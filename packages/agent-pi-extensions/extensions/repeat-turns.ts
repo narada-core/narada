@@ -41,9 +41,23 @@ const ENTRY_TYPE = "repeat-turns-state";
 const MAX_ITERATIONS = 200;
 const STOP_MARKER = "[REPEAT_STOP]";
 const MAX_SNAPSHOT_CHARS = 40_000;
-const INBOX_POLL_TIMEOUT_MS = 20_000;
+const INBOX_POLL_TIMEOUT_MS = 30_000;
 const NARADA_MARICI_INBOX_POLL_EVENT = "narada:mcp:marici-inbox-poll";
+const TRAVERSAL_PROTOCOL_ID = "marici.issue-tree.turn.v2";
+const INTEGER_TOKEN_PATTERN = /(?<![\p{L}\p{N}_])\d+(?![\p{L}\p{N}_])/gu;
 const TRAVERSAL_BLOCK_PATTERN = /^- (?:ID:\s*)?([^\r\n—]+?)(?:\s+—[^\r\n]*)?[\r\n][\s\S]*?(?=^- (?:ID:\s*)?[^\r\n—]+(?:\s+—[^\r\n]*)?[\r\n]|(?![\s\S]))/gm;
+
+type RepeatInvocation = { total: number; prompt: string };
+
+export function parseRepeatInvocation(args: string): RepeatInvocation | null {
+	const text = args.trim();
+	if (!text) return null;
+	const explicit = text.match(/^(\d+)\s+([\s\S]+)$/);
+	if (explicit) return { total: Number(explicit[1]), prompt: explicit[2].trim() };
+	const integerTokens = [...text.matchAll(INTEGER_TOKEN_PATTERN)];
+	if (integerTokens.length !== 1) return null;
+	return { total: Number(integerTokens[0][0]), prompt: text };
+}
 
 function traversalBlocks(text: string): Map<string, string> {
 	const blocks = new Map<string, string>();
@@ -185,6 +199,11 @@ export function parsePointerField(text: string, field: string): string {
 	return match?.[1]?.trim() ?? "";
 }
 
+export function transitionEventPointer(text: string): string {
+	const pointer = parsePointerField(text, "graph");
+	return /^ev-[A-Za-z0-9-]+$/.test(pointer) ? pointer : "";
+}
+
 export function finalPathNode(path: string): string {
 	const nodes = path.split(/\s*(?:>|→)\s*/).map((value) => value.trim()).filter(Boolean);
 	return nodes.at(-1) ?? "";
@@ -224,6 +243,7 @@ export default function (pi: ExtensionAPI) {
 	let runtimeGeneration = 0;
 	let disposed = false;
 	let inboxPollController: AbortController | undefined;
+	let notifyOnAgentEnd = false;
 
 	function persist(): void {
 		pi.appendEntry(ENTRY_TYPE, { ...state });
@@ -319,7 +339,9 @@ export default function (pi: ExtensionAPI) {
 					throw new Error("Marici inbox poll returned an invalid cursor interval");
 				}
 				polledCursor = result.newCursor;
-				inboxLine = `NEW_MESSAGES: ${result.count} since_sequence=${previousCursor} through_sequence=${polledCursor}`;
+				inboxLine = result.count > 0
+					? `NEW_MESSAGES: ${result.count} since_sequence=${previousCursor} through_sequence=${polledCursor}`
+					: "";
 			} catch (error) {
 				if (isStale() || !state.active) {
 					dispatching = false;
@@ -343,14 +365,14 @@ export default function (pi: ExtensionAPI) {
 		const isTraversalContinuation = state.mode === "traverse" && state.initialStateEmitted;
 		const body = isTraversalContinuation
 			? [
-				`Continue graph-backed programme with tree=${state.treeId || "resolve-by-objective"}, selected=${state.activeLeaf || "read-frontier"}, version=${state.selectedNodeVersion || "read-current"}, last_event=${state.lastTransitionEvent || "none"}.`,
-				"Use binding marici-epistemic-graph: one atomic epistemic_graph_issue_tree_resume call and one idempotent epistemic_graph_issue_tree_transition call. If resume.selected is null and frontier.items is nonempty, work on frontier.items[0] and use transition nodes mode with that node's next version; selected-only mode is invalid when no leaf is selected. Do not spend a turn merely selecting a leaf. Ownership-blocked local mutation is not terminal while an authorized communication or handoff edge exists: create an active handoff successor and send the owner an exact evidence-bearing request. A fresh resume may establish terminal void only when selected is null, the unresolved frontier is empty, no nonredundant successor or valid transition target exists, and local execution plus owner handoff are unavailable or forbidden. In that case, omit the transition call and emit [REPEAT_STOP reason=\"<durable reason>\"] as a standalone final line. Do not use the command merely because one leaf completed or one branch is blocked. Do not invent a marici-issue-tree binding. Inspect schemas only after typed contract drift. Complete one substantive leaf, then give the result plus compact ACTIVE_PATH and LEAF_UPDATE lines.",
+				`Continue graph-backed programme with tree=${state.treeId || "resolve-by-objective"}, selected=${state.activeLeaf || "read-frontier"}, version=${state.selectedNodeVersion || "read-current"}, last_event=${state.lastTransitionEvent || "not-returned-by-transition"}.`,
+				`Apply traversal protocol ${TRAVERSAL_PROTOCOL_ID} from the initial dispatch: one fresh resume, one substantive leaf, one idempotent transition, one distinct closing Marici inbox poll, then compact ACTIVE_PATH and LEAF_UPDATE lines. A transition admission without an event id is graph=admitted; do not add a resume call.`,
 			].join("\n")
 			: state.prompt;
 		const message = [
 			body,
 			...(state.mode === "traverse"
-				? ["", "The pre-dispatch NEW_MESSAGES poll is the opening inbox check. Perform a distinct closing Marici inbox poll during the agent turn to reconcile arrivals during work.", inboxLine]
+				? ["", "The pre-dispatch inbox poll is the opening inbox check. Perform a distinct closing Marici inbox poll during the agent turn to reconcile arrivals during work.", ...(inboxLine ? [inboxLine] : [])]
 				: [""]),
 			`Iteration ${iteration} of ${state.total}.`,
 			"Complete one substantive agent turn using freshly read mutable state.",
@@ -437,7 +459,8 @@ export default function (pi: ExtensionAPI) {
 		iterationProducedAssistant = false;
 	});
 
-	pi.on("agent_end", async (event) => {
+	pi.on("agent_end", async (event, ctx) => {
+		if (notifyOnAgentEnd) emitWindowsTerminalBell(ctx);
 		if (disposed || !state.active || !iterationStarted || state.mode !== "repeat") return;
 		const messages = Array.isArray(event.messages) ? event.messages : [];
 		for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -476,8 +499,8 @@ export default function (pi: ExtensionAPI) {
 		if (treeId) state.treeId = treeId;
 		const version = Number(parsePointerField(text, "version"));
 		if (Number.isSafeInteger(version) && version > 0) state.selectedNodeVersion = version;
-		const eventId = parsePointerField(text, "graph");
-		if (eventId && eventId !== "unavailable") state.lastTransitionEvent = eventId;
+		const eventId = transitionEventPointer(text);
+		if (eventId) state.lastTransitionEvent = eventId;
 		persist();
 		updateStatus(ctx);
 	});
@@ -509,14 +532,13 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	async function startRepeat(args: string, ctx: ExtensionContext, notifyOnFinish: boolean, commandName: string): Promise<void> {
-		const match = args.trim().match(/^(\d+)\s+([\s\S]+)$/);
-		if (!match) {
-			ctx.ui.notify(`Usage: /${commandName} <1-200> <prompt>`, "warning");
+		const invocation = parseRepeatInvocation(args);
+		if (!invocation) {
+			ctx.ui.notify(`Usage: /${commandName} <1-200> <prompt> | /${commandName} <text containing exactly one integer>`, "warning");
 			return;
 		}
 		const generation = supersedeActiveRun(ctx);
-		const total = Number(match[1]);
-		const prompt = match[2].trim();
+		const { total, prompt } = invocation;
 		if (!Number.isSafeInteger(total) || total < 1 || total > MAX_ITERATIONS) {
 			ctx.ui.notify(`Repeat count must be between 1 and ${MAX_ITERATIONS}.`, "warning");
 			return;
@@ -530,6 +552,19 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify("Previous run aborted; replacement repeat will dispatch when Pi settles.", "info");
 		}
 	}
+
+	pi.registerCommand("notify-on-agent-end", {
+		description: "Enable or disable a terminal bell when an agent turn ends (current Pi process only)",
+		handler: async (args, ctx) => {
+			const choice = args.trim().toLowerCase();
+			if (choice !== "on" && choice !== "off") {
+				ctx.ui.notify("Usage: /notify-on-agent-end on|off", "warning");
+				return;
+			}
+			notifyOnAgentEnd = choice === "on";
+			ctx.ui.notify(`Agent-end terminal bell ${choice}.`, "info");
+		},
+	});
 
 	pi.registerCommand("repeat", {
 		description: "Run one prompt for N sequential substantive turns",
@@ -564,7 +599,7 @@ export default function (pi: ExtensionAPI) {
 				selector,
 				"Use binding marici-epistemic-graph through atomic calls: objective-oriented epistemic_graph_issue_tree_resume, then idempotent epistemic_graph_issue_tree_transition. If resume.selected is null and frontier.items is nonempty, work on frontier.items[0] and use transition nodes mode with that node's next version; selected-only mode is invalid when no leaf is selected. Do not spend a turn merely selecting a leaf. Ownership-blocked local mutation is not terminal while an authorized communication or handoff edge exists: create an active handoff successor and send the owner an exact evidence-bearing request. Do not invent a marici-issue-tree binding or ask marici-task-lifecycle for graph tools. Use the stable contract without schema inspection; inspect only after typed contract drift. If unavailable, report graph=unavailable.",
 				"Leaf blockers are branch-local; create nonredundant research branches autonomously. Leaf completion never stops the programme. A fresh resume may establish terminal void only when selected is null, the unresolved frontier is empty, no nonredundant successor or valid transition target exists, and local execution plus owner handoff are unavailable or forbidden. In that case, omit the transition call and emit [REPEAT_STOP reason=\"<durable reason>\"] as a standalone final line. Never emit it merely because the turn budget is exhausted.",
-				"Do not print schemas, policy, or unchanged state. Give the research result, then exactly: ACTIVE_PATH: <ids>; LEAF_UPDATE: <id> | <status> | <result/blocker> | next=<id> | tree=<tree_id> | version=<selected_version> | graph=<event/unavailable>. Keep the update under 600 characters.",
+				"Do not print schemas, policy, or unchanged state. Give the research result, then exactly: ACTIVE_PATH: <ids>; LEAF_UPDATE: <id> | <status> | <result/blocker> | next=<id> | tree=<tree_id> | version=<next_selected_version> | graph=<event/admitted/unavailable>. A transition response that reports admission without an event id is graph=admitted; do not issue a second resume merely to recover the event id. Keep the update under 600 characters.",
 			].join("\n");
 			state = {
 				...emptyState(),

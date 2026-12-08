@@ -15,6 +15,68 @@ pi install /absolute/path/to/narada/packages/agent-pi-extensions
 Use `pi install -l` when the package should be recorded in project-local Pi
 settings. Pi must trust the project before loading project-local resources.
 
+## Session bookmarks
+
+Run `/session-bookmarks` to open the bookmark list. Type to filter by label
+or workspace. Press **Enter** to resume, **Ctrl+I** to add the current session,
+**Ctrl+P** for details, **Ctrl+R** to rename the bookmark, **Ctrl+D** to remove
+it, or **F1** for help.
+
+Bookmarks have their own store. Renaming or removing one does not change
+the session log or the `/resume` index.
+
+## Session resume (Pi 1.8 TUI)
+
+`/resume` and the configured resume shortcut open Pi's built-in picker.
+Pi can read session logs to show previews. `/session-bookmarks` uses its
+own store and opens a log only when you select a bookmark. The package no
+longer updates the resume index by default.
+
+## Recently used slash commands (Pi 1.8)
+
+The installed package loads this extension by default. Submit `/snippet`,
+then type `/s`. Pi shows matching commands in order of
+last submission, newest first. Unused matches keep Pi's normal order. Path
+and command-argument completion do not change. Pi saves up to 256 command
+names in `recent-slash-commands.sqlite` in the Pi agent directory. The order
+survives `/reload` and restart. Command arguments are not saved. Load this
+after any extension that replaces the editor so it can wrap that editor.
+
+`/repeat-history [search text]` recalls original Repeat submissions from the
+current session branch, including after reload or reopen. It puts the exact
+recorded text into the editor without running it. Native Up-arrow restoration
+is still managed by Pi; it is not a substitute for this picker.
+
+## Link snippets to context triggers
+
+Run `/on-context-threshold list`. Add or edit a trigger, then choose **Enter
+text** or **Use a saved snippet**. Type part of the snippet title to filter the
+list, press **Ctrl+P** to preview, or press **Enter** to link it.
+
+Linked triggers use the current snippet text each time they fire. A rename
+preserves the link. Use **Copy to editable text** to unlink and keep a separate
+copy. If the snippet is deleted, the trigger shows **Missing snippet** and does
+not send a follow-up. Existing snippets remain readable and migrate to the
+ID-based store on the next snippet change.
+
+## Experimental work queue (Pi 1.7)
+
+Test in a separate profile with Repeat loaded. Disable Ledger and any other
+extension that starts follow-up turns automatically. Load `work-queue.ts`
+explicitly with `pi -e /absolute/path/to/extensions/work-queue.ts`.
+
+- **Ctrl+Alt+Q** adds the draft and clears it only after validation.
+- **`/work-queue`** lists pending items and lets you edit or remove them.
+- The queue accepts plain prompts, `/repeat`, and `/repeat-then-notify`. Do not
+  submit other work while it is dispatching.
+- **`/work-queue skip`** and **`/work-queue retry`** resolve known failures. An
+  unconfirmed send pauses the queue and cannot be skipped or retried. Restart
+  Pi to start a fresh queue; reload does not cancel a send already in Pi.
+
+The queue is not persistent. It does not change Pi's native shortcuts or
+Up-arrow history. The integration probe is `test/pi-queue-probe.mjs` with
+`--extension` and the path to Pi 1.7's `dist/index.js`.
+
 ## Extension
 
 `repeat-turns.ts` provides bounded sequential repeat and issue-tree traversal

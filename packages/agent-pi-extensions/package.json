@@ -12,8 +12,14 @@
   "pi": {
     "extensions": [
       "./extensions/repeat-turns.ts",
+      "./extensions/command-visibility.ts",
+      "./extensions/on-context-threshold.ts",
       "./extensions/snippet.ts",
-      "./extensions/prompt-history.ts"
+      "./extensions/prompt-history.ts",
+      "./extensions/after-compaction.ts",
+      "./extensions/recent-slash-commands.ts",
+      "./extensions/turn-duration.ts",
+      "./extensions/session-bookmarks.ts"
     ]
   },
   "scripts": {

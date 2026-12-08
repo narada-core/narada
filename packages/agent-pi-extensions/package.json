@@ -11,7 +11,9 @@
   ],
   "pi": {
     "extensions": [
-      "./extensions/repeat-turns.ts"
+      "./extensions/repeat-turns.ts",
+      "./extensions/snippet.ts",
+      "./extensions/prompt-history.ts"
     ]
   },
   "scripts": {

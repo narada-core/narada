@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import registerThreshold from '../extensions/on-context-threshold.ts';
 
 import extension, { parseRepeatInvocation, repeatStopReason, transitionEventPointer } from '../extensions/repeat-turns.ts';
 
-function createHarness() {
+function createHarness(events = { on() {}, off() {}, emit() {} }) {
   const commands = new Map();
   const handlers = new Map();
   const sent = [];
   const entries = [];
   const notifications = [];
   const pi = {
-    events: { on() {}, off() {}, emit() {} },
+    events,
     on(name, handler) { handlers.set(name, handler); },
     appendEntry(type, data) { entries.push({ type, data }); },
     sendUserMessage(message) { sent.push(message); },
@@ -50,6 +55,49 @@ test('repeat invocation accepts explicit count plus prompt or one text argument 
   assert.equal(parseRepeatInvocation('inspect 3 and compare 4'), null);
   assert.equal(parseRepeatInvocation('inspect version2'), null);
   assert.equal(parseRepeatInvocation(''), null);
+});
+
+test('repeat-cycle snapshots eligible inputs and replays them in order', async () => {
+  const h = createHarness();
+  const input = (text, source = 'interactive') => h.handlers.get('input')({ text, source }, h.context);
+  await input('first');
+  await input('/not-a-prompt');
+  await input('second');
+  await input('injected', 'extension');
+  await h.commands.get('repeat-cycle').handler('2 2', h.context);
+  await input('later');
+  for (let i = 0; i < 4; i++) await completeIteration(h, 'done');
+  assert.deepEqual(h.sent, ['first', 'second', 'first', 'second']);
+});
+
+test('a due threshold runs between cycle iterations in either handler order', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-cycle-threshold-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const thresholdFirst of [true, false]) {
+    const events = new EventEmitter();
+    const h = createHarness(events);
+    const handlers = new Map();
+    let command, followUp;
+    registerThreshold({ events, on: (name, handler) => handlers.set(name, handler),
+      registerCommand: (_, options) => { command = options.handler; }, appendEntry() {},
+      sendMessage: message => { followUp = message; h.sent.push(message.content); },
+    }, join(dir, `${thresholdFirst}.json`));
+    h.context.getContextUsage = () => ({ percent: 95 });
+    await command('add ledger 90 report', h.context);
+    const repeatSettle = h.handlers.get('agent_settled');
+    h.handlers.set('agent_settled', async (event, ctx) => {
+      if (thresholdFirst) handlers.get('agent_settled')(event, ctx);
+      await repeatSettle(event, ctx);
+      if (!thresholdFirst) handlers.get('agent_settled')(event, ctx);
+    });
+    await h.handlers.get('input')({ text: 'cycle prompt', source: 'interactive' }, h.context);
+    await h.commands.get('repeat-cycle').handler('1 2', h.context);
+    await completeIteration(h, 'done');
+    assert.deepEqual(h.sent, ['cycle prompt', 'report']);
+    handlers.get('agent_end')({ messages: [{ ...followUp, role: 'custom' }, { role: 'assistant', stopReason: 'stop' }] });
+    await h.handlers.get('agent_settled')({}, h.context);
+    assert.deepEqual(h.sent, ['cycle prompt', 'report', 'cycle prompt']);
+  }
 });
 
 test('single-text repeat invocation dispatches the extracted count', async () => {
@@ -142,7 +190,12 @@ test('repeat-then-notify emits once after the complete repeat sequence', async (
     return originalWrite.call(this, chunk, ...rest);
   };
   try {
+    harness.context.isIdle = () => false;
+    harness.context.abort = () => assert.fail('queued repeat must not abort the current run');
     await harness.commands.get('repeat-then-notify').handler('2 test prompt', harness.context);
+    assert.equal(harness.sent.length, 0);
+    harness.context.isIdle = () => true;
+    await harness.handlers.get('agent_settled')({}, harness.context);
     assert.equal(harness.sent.length, 1);
 
     await completeIteration(harness, 'first result');

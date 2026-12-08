@@ -59,6 +59,16 @@ export function parseRepeatInvocation(args: string): RepeatInvocation | null {
 	return { total: Number(integerTokens[0][0]), prompt: text };
 }
 
+export const validRepeatCount = (total: number) => Number.isSafeInteger(total) && total >= 1 && total <= MAX_ITERATIONS;
+
+export function parseRepeatCycleInvocation(args: string) {
+	const match = /^(\d+)\s+(\d+)$/.exec(args.trim());
+	if (!match) return null;
+	const count = Number(match[1]), cycles = Number(match[2]);
+	const total = count * cycles;
+	return count >= 1 && cycles >= 1 && validRepeatCount(total) ? { count, total } : null;
+}
+
 function traversalBlocks(text: string): Map<string, string> {
 	const blocks = new Map<string, string>();
 	for (const match of text.matchAll(TRAVERSAL_BLOCK_PATTERN)) {
@@ -244,6 +254,16 @@ export default function (pi: ExtensionAPI) {
 	let disposed = false;
 	let inboxPollController: AbortController | undefined;
 	let notifyOnAgentEnd = false;
+	const recentPrompts: string[] = [];
+	let cycle: string[] | undefined;
+	let cycleWaitingForThreshold = false;
+
+	pi.on("input", (event) => {
+		if ((event.source === "interactive" || event.source === "rpc") && event.text.trim() && !event.text.trimStart().startsWith("/") && !event.images?.length) {
+			recentPrompts.push(event.text);
+			if (recentPrompts.length > MAX_ITERATIONS) recentPrompts.shift();
+		}
+	});
 
 	function persist(): void {
 		pi.appendEntry(ENTRY_TYPE, { ...state });
@@ -265,7 +285,12 @@ export default function (pi: ExtensionAPI) {
 		return notifyOnFinish;
 	}
 
-	function finish(ctx: ExtensionContext, reason: string): void {
+	function reportRepeatResult(status: "finished" | "failed" | "aborted" | "replaced", reason: string): void {
+		if (state.mode !== "repeat") return;
+		pi.events?.emit("narada:repeat-result", { generation: state.generation, prompt: state.prompt, status, reason });
+	}
+
+	function finish(ctx: ExtensionContext, reason: string, outcome: "finished" | "aborted" = reason === "cancelled" ? "aborted" : "finished"): void {
 		const notifyOnFinish = consumeFinishNotification();
 		inboxPollController?.abort();
 		inboxPollController = undefined;
@@ -280,11 +305,15 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(ctx);
 		ctx.ui.notify(`Repeat stopped: ${reason}`, "info");
 		if (notifyOnFinish) emitWindowsTerminalBell(ctx);
+		reportRepeatResult(outcome, reason);
 	}
 
 	function supersedeActiveRun(ctx: ExtensionContext): number {
+		cycle = undefined;
+		cycleWaitingForThreshold = false;
 		inboxPollController?.abort();
 		inboxPollController = undefined;
+		if (state.active) reportRepeatResult("replaced", "A new run replaced the repeat.");
 		state.generation += 1;
 		if (!state.active) return state.generation;
 		state.active = false;
@@ -387,7 +416,7 @@ export default function (pi: ExtensionAPI) {
 		lastAssistantRequestedStop = false;
 		lastAssistantStopReason = "";
 		try {
-			pi.sendUserMessage(message);
+			pi.sendUserMessage(cycle?.[(iteration - 1) % cycle.length] ?? message);
 			if (isStale() || !state.active) return;
 			state.nextIteration = iteration + 1;
 			if (state.mode === "traverse") {
@@ -416,6 +445,8 @@ export default function (pi: ExtensionAPI) {
 		disposed = false;
 		dispatching = false;
 		state = emptyState();
+		recentPrompts.length = 0;
+		cycle = undefined;
 		lastAssistantRequestedStop = false;
 		lastAssistantStopReason = "";
 		awaitingAgentStart = false;
@@ -505,21 +536,41 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(ctx);
 	});
 
-	pi.on("agent_settled", async (_event, ctx) => {
+	function holdCycle(event: object, ctx: ExtensionContext): boolean {
+		if (!cycle || state.nextIteration > state.total) return false;
+		const decision: { status?: "wait" | "paused" | "ready" } = {};
+		pi.events?.emit("narada:repeat-cycle-settled", { event, ctx, reply: (status: typeof decision.status) => { decision.status = status; } });
+		if (decision.status === "wait") {
+			cycleWaitingForThreshold = true;
+			return true;
+		}
+		if (cycleWaitingForThreshold && decision.status !== "ready") {
+			cycleWaitingForThreshold = false;
+			finish(ctx, "context follow-up did not complete", "aborted");
+			return true;
+		}
+		cycleWaitingForThreshold = false;
+		return false;
+	}
+
+	pi.on("agent_settled", async (event, ctx) => {
 		if (disposed || !state.active) return;
 		if (!iterationStarted) {
-			await dispatchNext(ctx);
+			if (!holdCycle(event, ctx)) await dispatchNext(ctx);
 			return;
 		}
 		iterationStarted = false;
-		if (!iterationProducedAssistant) {
+		const aborted = "aborted" in event && event.aborted === true;
+		if (aborted || !iterationProducedAssistant) {
 			const notifyOnFinish = consumeFinishNotification();
 			state.nextIteration = Math.max(1, state.nextIteration - 1);
 			state.active = false;
 			persist();
 			updateStatus(ctx);
-			ctx.ui.notify("Traversal paused: the agent run settled without an assistant result; the iteration was not consumed.", "warning");
+			const reason = aborted ? "The run was aborted." : "The run settled without an assistant result.";
+			ctx.ui.notify(`${reason} The iteration was not consumed.`, "warning");
 			if (notifyOnFinish) emitWindowsTerminalBell(ctx);
+			reportRepeatResult(aborted ? "aborted" : "failed", reason);
 			return;
 		}
 		iterationProducedAssistant = false;
@@ -528,7 +579,7 @@ export default function (pi: ExtensionAPI) {
 			finish(ctx, reason);
 			return;
 		}
-		await dispatchNext(ctx);
+		if (!holdCycle(event, ctx)) await dispatchNext(ctx);
 	});
 
 	async function startRepeat(args: string, ctx: ExtensionContext, notifyOnFinish: boolean, commandName: string): Promise<void> {
@@ -537,20 +588,17 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /${commandName} <1-200> <prompt> | /${commandName} <text containing exactly one integer>`, "warning");
 			return;
 		}
-		const generation = supersedeActiveRun(ctx);
 		const { total, prompt } = invocation;
-		if (!Number.isSafeInteger(total) || total < 1 || total > MAX_ITERATIONS) {
+		if (!validRepeatCount(total)) {
 			ctx.ui.notify(`Repeat count must be between 1 and ${MAX_ITERATIONS}.`, "warning");
 			return;
 		}
+		const generation = supersedeActiveRun(ctx);
 		state = { ...emptyState(), active: true, mode: "repeat", prompt, total, notifyOnFinish, generation };
 		persist();
 		updateStatus(ctx);
 		if (ctx.isIdle()) await dispatchNext(ctx);
-		else {
-			ctx.abort();
-			ctx.ui.notify("Previous run aborted; replacement repeat will dispatch when Pi settles.", "info");
-		}
+		else ctx.ui.notify("Repeat queued. It will start when Pi settles.", "info");
 	}
 
 	pi.registerCommand("notify-on-agent-end", {
@@ -569,6 +617,37 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("repeat", {
 		description: "Run one prompt for N sequential substantive turns",
 		handler: (args, ctx) => startRepeat(args, ctx, false, "repeat"),
+	});
+
+	pi.registerCommand("repeat-cycle", {
+		description: "Replay recent text prompts in order for N cycles. Run without arguments for help.",
+		handler: async (args, ctx) => {
+			const invocation = parseRepeatCycleInvocation(args);
+			if (!invocation) {
+				ctx.ui.notify(`Usage: /repeat-cycle <previous-prompts> <cycles> (maximum ${MAX_ITERATIONS} total runs). Example: /repeat-cycle 3 5`, "info");
+				return;
+			}
+			const { count, total } = invocation;
+			const branch = ctx.sessionManager?.getBranch();
+			const prompts = branch ? branch.flatMap(entry => {
+				if (entry.type !== "message" || entry.message.role !== "user") return [];
+				const content = entry.message.content;
+				if (typeof content !== "string" && content.some(block => block.type !== "text")) return [];
+				const text = typeof content === "string" ? content : content.map(block => block.type === "text" ? block.text : "").join("\n");
+				return text.trim() && !text.trimStart().startsWith("/") ? [text] : [];
+			}) : recentPrompts;
+			if (count > prompts.length) {
+				ctx.ui.notify(`Only ${prompts.length} eligible text prompts in this session branch.`, "warning");
+				return;
+			}
+			const generation = supersedeActiveRun(ctx);
+			cycle = prompts.slice(-count);
+			state = { ...emptyState(), active: true, mode: "repeat", prompt: cycle[0]!, total, generation };
+			persist();
+			updateStatus(ctx);
+			if (ctx.isIdle()) await dispatchNext(ctx);
+			else ctx.ui.notify("Cycle queued. It will start when Pi settles.", "info");
+		},
 	});
 
 	pi.registerCommand("repeat-then-notify", {

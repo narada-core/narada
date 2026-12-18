@@ -1,5 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { addCounts, emptyCounts, tokenText, measured, turnDisplay, type Counts } from './token-usage.js';
+
 export function formatTurnDuration(ms: number): string {
 	const seconds = Math.max(0, Math.floor(ms / 1000));
 	const pad = (value: number) => String(value).padStart(2, "0");
@@ -13,21 +15,14 @@ export default function registerTurnDuration(pi: ExtensionAPI) {
 	const entryType = "narada:turn-duration-v1";
 	pi.registerEntryRenderer<{ text: string }>(entryType, (entry, _options, theme) => {
 		const text = entry.data?.text;
-		if (typeof text !== "string" || !/^Turn duration: \d+(?::\d{2}){1,2}(?: · Tokens: [\d,]+ uncached in \/ [\d,]+ cached in \/ [\d,]+ out)?$/u.test(text)) return undefined;
-		return {
-			invalidate() {},
-			render(width) {
-				const lines: string[] = [];
-				if (width > 0) for (let start = 0; start < text.length; start += width) lines.push(theme.fg("muted", text.slice(start, start + width)));
-				return lines;
-			},
-		};
+		if (typeof text !== "string" || !/^Turn duration: \d+(?::\d{2}){1,2}(?: · Tokens: (?:unknown|[\d,]+ uncached in \/ [\d,]+ cached in \/ [\d,]+ out(?: \(partial\))?))?$/u.test(text)) return undefined;
+		return turnDisplay([text], theme);
 	});
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let render: ((finished: boolean) => void) | undefined;
 	let clear: (() => void) | undefined;
-	let tokens: { input: number; cached: number; output: number } | undefined;
-	const formatTokens = new Intl.NumberFormat("en-US");
+	let tokens: Counts | undefined;
+	let incomplete = false;
 	function stop() {
 		clearInterval(timer);
 		timer = undefined;
@@ -39,9 +34,10 @@ export default function registerTurnDuration(pi: ExtensionAPI) {
 		if (!ctx.hasUI || ctx.mode !== "tui" || timer !== undefined) return;
 		const started = performance.now();
 		tokens = undefined;
+		incomplete = false;
 		render = finished => {
 			const elapsed = formatTurnDuration(performance.now() - started);
-			const usage = tokens ? ` · Tokens: ${formatTokens.format(tokens.input)} uncached in / ${formatTokens.format(tokens.cached)} cached in / ${formatTokens.format(tokens.output)} out` : "";
+			const usage = tokens ? ` · ${tokenText(tokens)}${incomplete ? ' (partial)' : ''}` : incomplete ? ' · Tokens: unknown' : '';
 			if (!finished) {
 				ctx.ui.setWorkingMessage(`Working · Turn elapsed: ${elapsed}${usage}`);
 				return;
@@ -57,16 +53,8 @@ export default function registerTurnDuration(pi: ExtensionAPI) {
 	pi.on("message_end", ({ message }) => {
 		if (!render || message.role !== "assistant") return;
 		const usage = message.usage;
-		if (!usage) return;
-		const { input, output, cacheRead, cacheWrite } = usage;
-		if (![input, output, cacheRead, cacheWrite].every(count => Number.isSafeInteger(count) && count >= 0)) return;
-		// Cache writes are new input; cache reads are reused input.
-		const uncached = input + cacheWrite;
-		if (uncached === 0 && cacheRead === 0 && output === 0 && (message.stopReason === "aborted" || message.stopReason === "error")) return;
-		tokens ??= { input: 0, cached: 0, output: 0 };
-		tokens.input += uncached;
-		tokens.cached += cacheRead;
-		tokens.output += output;
+		if (measured(usage)) addCounts(tokens ??= emptyCounts(), usage);
+		else incomplete = true;
 		render(false);
 	});
 	pi.on("agent_settled", () => {

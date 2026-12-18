@@ -300,7 +300,8 @@ try {
     const reply = rows.findIndex(row => row.includes('Mock response complete'));
     const duration = rows.findIndex(row => /\bTurn duration: 0:0[1-9] · Tokens: 100 uncached in \/ 0 cached in \/ 4 out\b/.test(row));
     const editorBorder = rows.findIndex((row, index) => index > duration && /^─{10,}$/.test(row));
-    return reply >= 0 && duration > reply && editorBorder > duration;
+    return reply >= 0 && duration > reply && editorBorder > duration &&
+      rows[reply].indexOf('Mock response complete') === rows[duration].indexOf('Turn duration:');
   });
   console.log('PASS: turn timer advances during work and appends the final duration after the reply');
   write('/settings\r');

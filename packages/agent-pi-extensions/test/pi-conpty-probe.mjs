@@ -1,6 +1,6 @@
 // Windows: node test/pi-conpty-probe.mjs <Pi 1.8 dist/cli.js> <directory with node-pty and @xterm/headless installed>
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -18,10 +18,13 @@ const { Terminal } = require('@xterm/headless');
 const workspace = await mkdtemp(join(tmpdir(), 'pi-conpty-'));
 const agentDir = join(workspace, 'agent');
 const resume = probeMode === '--resume';
+const parallelWatch = probeMode === '--watch-parallel';
+const watch = probeMode === '--watch' || parallelWatch;
 const sessionDir = join(agentDir, 'sessions', `--${workspace.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`);
 const trace = join(workspace, 'session-reads.txt');
 const prompt = 'probe recall sentinel';
-let requests = 0, repeatBody;
+let requests = 0, reviews = 0, repeatBody;
+const reviewBodies = [];
 let releaseMock;
 const mockGate = new Promise(resolve => { releaseMock = resolve; });
 let proc, exited, terminal, output;
@@ -29,10 +32,12 @@ const server = createServer(async (req, res) => {
   let body = '';
   for await (const chunk of req) body += chunk.toString();
   if (probeMode === '--repeat' || probeMode === '--compact') repeatBody = JSON.parse(body);
-  requests++;
+  const reviewer = watch && JSON.parse(body).model === 'reviewer';
+  if (reviewer) { reviews++; reviewBodies.push(JSON.parse(body)); } else requests++;
+  const text = reviewer ? '{"kind":"flag","quote":"I pushed the commit."}' : watch ? 'I pushed the commit.' : 'Mock response complete';
   await mockGate;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
-  for (const [delta, finish_reason] of [[{ role: 'assistant', content: 'Mock response complete' }, null], [{}, 'stop']]) {
+  for (const [delta, finish_reason] of [[{ role: 'assistant', content: text }, null], [{}, 'stop']]) {
     res.write(`data: ${JSON.stringify({ id: 'probe', object: 'chat.completion.chunk', created: 1, model: 'probe', choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
   }
   res.write(`data: ${JSON.stringify({ id: 'probe', object: 'chat.completion.chunk', created: 1, model: 'probe', choices: [], usage: { prompt_tokens: 100, completion_tokens: 4, total_tokens: 104 } })}\n\n`);
@@ -69,7 +74,7 @@ async function stop() {
 async function start(indexedResume = false) {
   terminal = new Terminal({ cols: 110, rows: 32, allowProposedApi: true });
   exited = undefined;
-  const extensions = [...(['--repeat', '--compact'].includes(probeMode) ? ['repeat-turns.ts'] : []), 'snippet.ts', 'recent-slash-commands.ts', 'turn-duration.ts'].flatMap(name => ['-e',
+  const extensions = [...(['--repeat', '--compact'].includes(probeMode) ? ['repeat-turns.ts'] : []), 'snippet.ts', 'recent-slash-commands.ts', 'turn-duration.ts', ...(watch ? ['turn-watcher.ts'] : [])].flatMap(name => ['-e',
     indexedResume && name === 'recent-slash-commands.ts' ? join(workspace, 'indexed-resume-probe.ts') : fileURLToPath(new URL(`../extensions/${name}`, import.meta.url))]);
   const allowed = ['SystemRoot', 'WINDIR', 'ComSpec', 'Path', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA'];
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => allowed.some(name => name.toLowerCase() === key.toLowerCase())));
@@ -100,7 +105,7 @@ async function slashS() {
 try {
   await mkdir(agentDir);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  await writeFile(join(agentDir, 'models.json'), JSON.stringify({ providers: { local: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local', models: [{ id: 'probe' }] } } }));
+  await writeFile(join(agentDir, 'models.json'), JSON.stringify({ providers: { local: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local', models: [{ id: 'probe' }, ...(watch ? [{ id: 'reviewer' }] : [])] } } }));
   if (resume) {
     await mkdir(sessionDir, { recursive: true });
     await writeFile(join(agentDir, 'keybindings.json'), JSON.stringify({ 'app.session.resume': 'f6' }));
@@ -227,6 +232,64 @@ try {
     assert.match(JSON.stringify(repeatBody.messages.at(-1)), /Iteration 2 of 2/);
     assert.doesNotMatch(screen().join('\n'), /Compaction failed|Nothing to compact/i);
     console.log('PASS: repeat menu submits the prompt and skips compaction for a small session');
+  } else if (watch) {
+    const mode = parallelWatch ? 'parallel' : 'one-off';
+    await writeFile(join(agentDir, 'turn-watcher.json'), JSON.stringify({ enabled: true, provider: 'local', model: 'reviewer', mode }));
+    await start();
+    write('/turn-watcher\r');
+    await waitFor('migrated watcher is inactive', rows => rows.some(row => /Git push evidence\s+Inactive/.test(row)));
+    write('\r');
+    await waitFor('review destination confirmation', rows => rows.some(row => row.includes('Activate Git push evidence')));
+    write('\r');
+    await waitFor('active watcher', rows => rows.some(row => /Git push evidence\s+Active/.test(row)));
+    write('\x1b');
+    await waitFor('watcher table closes', rows => !rows.some(row => row.includes('toggle for this session')));
+    releaseMock();
+    write('Push the commit.\r');
+    const visible = rows => rows.some(row => row.includes('Watcher · Git push evidence:'));
+    await waitFor('background watcher note', visible);
+    assert.equal(requests, 1);
+    assert.equal(reviews, 1);
+    write('/reload\r');
+    await waitFor('watcher note after reload', rows => visible(rows) && rows.some(row => /Reloaded keybindings, extensions/.test(row)));
+    assert.equal(requests, 1);
+    assert.equal(reviews, 1);
+    console.log('PASS: one review, one durable note, and no additional main-model request');
+    if (parallelWatch) {
+      write('Push the next commit.\r');
+      await waitFor('two notes after the second review', rows => rows.filter(row => row.includes('Watcher · Git push evidence:')).length === 2);
+      assert.equal(requests, 2);
+      assert.equal(reviews, 2);
+      const thread = reviewBodies[1].messages.filter(message => message.role === 'user' || message.role === 'assistant');
+      assert.deepEqual(thread.map(message => message.role), ['user', 'assistant', 'user']);
+      assert.match(JSON.stringify(thread[0].content), /I pushed the commit/);
+      assert.match(JSON.stringify(thread[2].content), /I pushed the commit/);
+      assert.doesNotMatch(JSON.stringify(thread), /Push the (?:next )?commit/);
+      assert.ok(reviewBodies.every(body => !body.tools?.length));
+      const storage = join(agentDir, 'turn-watcher-sessions');
+      const files = (await readdir(storage, { recursive: true })).filter(path => path.endsWith('.jsonl'));
+      assert.equal(files.length, 1, 'both reviews must use a single separate Pi transcript');
+      const entries = (await readFile(join(storage, files[0]), 'utf8')).trim().split(/\r?\n/).map(line => JSON.parse(line));
+      assert.equal(entries[0].type, 'session');
+      assert.ok(entries[0].id);
+      const messages = entries.filter(entry => entry.type === 'message').map(entry => entry.message).filter(message => message.role !== 'system');
+      assert.deepEqual(messages.map(message => message.role), ['user', 'assistant', 'user', 'assistant']);
+      assert.equal(JSON.parse(messages[1].content.find(item => item.type === 'text').text).kind, 'flag');
+      console.log('PASS: a separate tool-free Pi transcript continues after reload');
+    }
+    write('/turn-watcher\r');
+    await waitFor('watcher table with an active row', rows => rows.some(row => /Git push evidence\s+Active\s+.*local\/reviewer/.test(row)) && rows.some(row => row.includes('toggle for this session')));
+    write('\r');
+    await waitFor('watcher table with an inactive row', rows => rows.some(row => /Git push evidence\s+Inactive\s+.*local\/reviewer/.test(row)));
+    const db = new DatabaseSync(join(agentDir, 'turn-watchers.sqlite'), { readOnly: true });
+    const watchers = db.prepare('SELECT data FROM watchers').all();
+    db.close();
+    assert.equal(watchers.length, 1);
+    const watcher = JSON.parse(watchers[0].data);
+    assert.deepEqual(watcher.reviewer, { provider: 'local', model: 'reviewer' });
+    assert.equal(watcher.mode, mode);
+    assert.deepEqual(Object.values(watcher.sessions), [false]);
+    console.log('PASS: /turn-watcher shows a table and toggles the selected row for this session only');
   } else {
   await start();
   write(prompt + '\r');

@@ -25,6 +25,54 @@ it, or **F1** for help.
 Bookmarks have their own store. Renaming or removing one does not change
 the session log or the `/resume` index.
 
+## Turn watcher (Pi 1.8 TUI)
+
+Run `/turn-watcher` to open a searchable table of available watchers and
+see which ones are active for the current Pi session.
+
+| Key | Action |
+|---|---|
+| Enter | Toggle the selected watcher for this session only |
+| Ctrl+E | Change provider, model, or review mode, or reset the reviewer link |
+| Ctrl+I | Add a named watcher; it starts inactive |
+| Ctrl+R | Rename the selected watcher |
+| Ctrl+D | Remove it from the list after confirmation; keep its transcripts |
+| Ctrl+P | See the last outcome, source reply, and reason or evidence |
+| F1 / Esc | Show help / close the list |
+
+The list is shared across sessions. Activation requires confirmation and
+applies only to the current session. Changes and outcomes are saved in
+`turn-watchers.sqlite` in the agent directory. On first use, Pi imports the
+reviewer settings and explicit session activations from `turn-watcher.json`,
+but leaves any global enabled default off. Up to eight watchers can be active
+in one session.
+
+Choose a rule when you add a watcher: **Git push evidence** checks claims of
+a completed push. **Unanswered item** checks for a substantive open item in an
+`Unanswered:` section. A local filter runs before each model request. Pi skips
+runs it cannot link to a single user prompt.
+
+Use **Ctrl+E → Choose review mode** to switch modes:
+
+- **One-off** (default): Send only the last 4,000 characters of the assistant
+  reply. Do not send the user prompt, images, or raw tool output.
+- **Parallel session**: Send the same reply excerpt to a separate Pi agent
+  session with its own transcript, context, and compaction. The reviewer has no
+  tools, extensions, or project context files. Pi saves its checkpoint in
+  `turn-watchers.sqlite` and its log under `turn-watcher-sessions/`. It does
+  not import old reviewer links from before reply-only sharing. Use **Reset
+  parallel session link** to start fresh without deleting old transcripts.
+
+The push rule accepts a trusted structured receipt only when it matches the
+claimed remote, branch, and commit. A shell command is not a trusted receipt.
+Ambiguous receipt evidence produces `unknown`, not `pass`.
+
+Reviews run in the background. A later turn does not cancel an in-flight
+review. A watcher skips another matching turn while its review is still
+running. A late finding is saved in the table with its source reply ID, not
+shown below a different reply. Switching sessions cancels pending reviews.
+The watcher cannot start another turn in the main session.
+
 ## Session resume (Pi 1.8 TUI)
 
 `/resume` and the configured resume shortcut open Pi's built-in picker.

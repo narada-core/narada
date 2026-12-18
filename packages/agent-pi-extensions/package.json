@@ -19,7 +19,8 @@
       "./extensions/after-compaction.ts",
       "./extensions/recent-slash-commands.ts",
       "./extensions/turn-duration.ts",
-      "./extensions/session-bookmarks.ts"
+      "./extensions/session-bookmarks.ts",
+      "./extensions/turn-watcher.ts"
     ]
   },
   "scripts": {

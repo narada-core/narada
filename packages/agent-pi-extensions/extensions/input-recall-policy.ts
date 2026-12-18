@@ -8,7 +8,7 @@ type Input =
 type Recall = { kind: "prompt" | "command"; text: string } | { kind: "native" } | { kind: "omit" };
 
 const omitCommands = new Set([
-	"snippet", "prompt-history", "on-context-threshold", "after-compaction", "work-queue", "session-bookmarks",
+	"snippet", "prompt-history", "on-context-threshold", "after-compaction", "work-queue", "session-bookmarks", "turn-watcher",
 	"repeat-history", "repeat-status", "repeat-cancel", "notify-on-agent-end", "traverse-issue-tree", "traverse-resume",
 ]);
 

@@ -21,12 +21,17 @@
       "./extensions/recent-slash-commands.ts",
       "./extensions/turn-duration.ts",
       "./extensions/session-bookmarks.ts",
-      "./extensions/turn-watcher.ts"
+      "./extensions/turn-watcher.ts",
+      "./extensions/participants.ts"
     ]
   },
   "scripts": {
     "test": "node --import tsx --test test/*.test.mjs",
+    "test:participant-cache": "node test/participant-cache-session.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "typebox": "1.1.38"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.10.0"

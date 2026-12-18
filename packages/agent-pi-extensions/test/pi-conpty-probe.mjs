@@ -21,12 +21,14 @@ const resume = probeMode === '--resume';
 const sessionDir = join(agentDir, 'sessions', `--${workspace.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`);
 const trace = join(workspace, 'session-reads.txt');
 const prompt = 'probe recall sentinel';
-let requests = 0;
+let requests = 0, repeatBody;
 let releaseMock;
 const mockGate = new Promise(resolve => { releaseMock = resolve; });
 let proc, exited, terminal, output;
 const server = createServer(async (req, res) => {
-  for await (const _ of req) {};
+  let body = '';
+  for await (const chunk of req) body += chunk.toString();
+  if (probeMode === '--repeat' || probeMode === '--compact') repeatBody = JSON.parse(body);
   requests++;
   await mockGate;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -67,7 +69,7 @@ async function stop() {
 async function start(indexedResume = false) {
   terminal = new Terminal({ cols: 110, rows: 32, allowProposedApi: true });
   exited = undefined;
-  const extensions = ['snippet.ts', 'recent-slash-commands.ts', 'turn-duration.ts'].flatMap(name => ['-e',
+  const extensions = [...(['--repeat', '--compact'].includes(probeMode) ? ['repeat-turns.ts'] : []), 'snippet.ts', 'recent-slash-commands.ts', 'turn-duration.ts'].flatMap(name => ['-e',
     indexedResume && name === 'recent-slash-commands.ts' ? join(workspace, 'indexed-resume-probe.ts') : fileURLToPath(new URL(`../extensions/${name}`, import.meta.url))]);
   const allowed = ['SystemRoot', 'WINDIR', 'ComSpec', 'Path', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA'];
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => allowed.some(name => name.toLowerCase() === key.toLowerCase())));
@@ -168,6 +170,63 @@ try {
       await waitFor(`${label}: native picker dismissed`, rows => !nativePicker(rows));
       console.log(`PASS: ${label} opens the built-in picker with the default extensions loaded`);
     }
+  } else if (probeMode === '--compact') {
+    await writeFile(join(agentDir, 'settings.json'), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+    await start();
+    write('Initial request\r');
+    await waitFor('active request', () => requests === 1);
+    write('/compact Keep test details\x11');
+    await waitFor('queued command', rows => rows.some(row => row.includes('Compaction queued')));
+    assert.equal(requests, 1);
+    releaseMock();
+    await waitFor('compaction request', () => requests === 2);
+    const messages = JSON.stringify(repeatBody.messages);
+    assert.match(messages, /Keep test details/);
+    assert.doesNotMatch(messages, /\/compact Keep test details/);
+    console.log('PASS: Ctrl+Q runs compaction with instructions instead of sending a user message');
+  } else if (probeMode === '--repeat') {
+    await start();
+    const visible = text => waitFor(text, rows => rows.some(row => row.includes(text)));
+    write('/repeat 20 ');
+    await visible('--compact-every 5');
+    write('\x1b[B'.repeat(3) + '\t');
+    await visible('/repeat 20 --compact-every 5');
+    write('\r');
+    await visible('Prompt to repeat');
+    write('Continue\r');
+    await visible('/repeat 20 --compact-every 5 Continue');
+    write('\x03');
+    await waitFor('editor cleared', () => !editorLine().trim());
+    write('/repeat\r');
+    await visible('Number of iterations');
+    write('1\r');
+    await visible('--notify · Off');
+    await visible('--compact-every · Increase count');
+    write('\r');
+    await visible('On · Ring once at the end');
+    write('\r');
+    await visible('--notify · On');
+    write('\x1b[B\r');
+    await visible('Number of iterations');
+    write('2\r');
+    await visible('After each iteration except the last');
+    write('\x1b[B\r');
+    await visible('--compact-every · Every 1 (1 scheduled)');
+    write('\x1b[B'.repeat(2) + '\r');
+    await visible('Prompt to repeat');
+    write('Inspect the menu\r');
+    await visible('/repeat 2 --notify --compact-every 1 Inspect the menu');
+    assert.equal(requests, 0);
+    write('\r');
+    await waitFor('first repeat request', () => !!repeatBody);
+    const user = repeatBody.messages.findLast(m => m.role === 'user');
+    assert.match(JSON.stringify(user.content), /Inspect the menu.*Iteration 1 of 2/);
+    assert.doesNotMatch(JSON.stringify(user.content), /--notify|--compact-every/);
+    releaseMock();
+    await waitFor('second iteration in a small session', () => requests === 2);
+    assert.match(JSON.stringify(repeatBody.messages.at(-1)), /Iteration 2 of 2/);
+    assert.doesNotMatch(screen().join('\n'), /Compaction failed|Nothing to compact/i);
+    console.log('PASS: repeat menu submits the prompt and skips compaction for a small session');
   } else {
   await start();
   write(prompt + '\r');

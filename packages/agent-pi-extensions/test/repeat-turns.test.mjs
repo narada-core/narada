@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import registerThreshold from '../extensions/on-context-threshold.ts';
 
-import extension, { parseRepeatInvocation, repeatStopReason, transitionEventPointer } from '../extensions/repeat-turns.ts';
+import extension, { parseRepeatCycleInvocation, parseRepeatInvocation, repeatStopReason, transitionEventPointer } from '../extensions/repeat-turns.ts';
 
 function createHarness(events = { on() {}, off() {}, emit() {} }) {
   const commands = new Map();
@@ -55,6 +55,190 @@ test('repeat invocation accepts explicit count plus prompt or one text argument 
   assert.equal(parseRepeatInvocation('inspect 3 and compare 4'), null);
   assert.equal(parseRepeatInvocation('inspect version2'), null);
   assert.equal(parseRepeatInvocation(''), null);
+});
+
+test('inline compaction choices preserve counts, stop at the prompt and exclude no-op intervals', () => {
+  const { commands } = createHarness();
+  for (const name of ['repeat', 'repeat-then-notify', 'repeat-cycle']) {
+    const complete = commands.get(name).getArgumentCompletions;
+    const counts = name === 'repeat-cycle' ? '4 5' : '20';
+    const choices = complete(counts + ' ');
+    const preset = choices.find(c => c.label === '--compact-every 5');
+    assert.equal(preset.value, counts + ' --compact-every 5' + (name === 'repeat-cycle' ? '' : ' '));
+    assert.match(preset.description, /3 compactions$/);
+    assert.ok(!choices.some(c => c.label === '--compact-every 20'));
+    assert.equal(complete(counts + ' Continue'), null);
+    if (name !== 'repeat-then-notify') {
+      assert.equal(complete(counts + ' --compact-every 5 ')[0].value, counts + ' --compact-every 5 --notify ');
+      assert.ok(complete(counts + ' --notify ').every(c => c.value.startsWith(counts + ' --notify --compact-every ')));
+    }
+    assert.equal(complete(counts + ' --notify --compact-every 5 '), null);
+    assert.equal(complete('1 ')?.length ?? 0, name === 'repeat' ? 1 : 0);
+    assert.equal(complete('201 '), null);
+  }
+});
+
+test('setup prepares an editable command, supports custom intervals, and never dispatches', async () => {
+  const h = createHarness();
+  h.context.hasUI = true;
+  h.context.sessionManager = { getSessionId: () => 'here' };
+  let editor = '', inputs, selection;
+  Object.assign(h.context.ui, {
+    input: async () => inputs.shift(),
+    select: async (_, labels) => {
+      const step = selection.shift();
+      assert.ok(step);
+      return labels.find(l => l.startsWith(step));
+    },
+    getEditorText: () => editor,
+    setEditorText: text => { editor = text; },
+  });
+  for (const [name, answers, option, expected] of [
+    ['repeat', ['20'], ['--notify', 'On', '--compact', 'Every 5', 'Insert'], '/repeat 20 --notify --compact-every 5 '],
+    ['repeat-then-notify', ['4'], ['--compact', 'No scheduled', 'Insert'], '/repeat-then-notify 4 '],
+    ['repeat-then-notify', ['4'], ['--notify', 'Off', 'Insert'], '/repeat 4 '],
+    ['repeat-cycle', ['3', '5', '15', '7'], ['--compact', 'Custom', '--notify', 'On', 'Insert'], '/repeat-cycle 3 5 --notify --compact-every 7'],
+    ['repeat', ['1'], ['--notify', 'cancel', 'Insert'], '/repeat 1 '],
+    ['repeat', ['1', '6'], ['--compact', 'Every 2', 'Insert'], '/repeat 6 --compact-every 2 '],
+    ['repeat-cycle', ['1', '1', '6'], ['--notify', 'On', '--compact', 'Every 2', 'Insert'], '/repeat-cycle 1 6 --notify --compact-every 2'],
+    ['repeat', ['10'], ['cancel'], ''],
+    ['repeat-cycle', ['2', undefined], 'Every', ''],
+    ['repeat', ['3', undefined], ['--notify', 'On', 'Insert', 'Insert'], '/repeat 3 --notify '],
+  ]) {
+    editor = '';
+    inputs = [...answers, 'inspect this'];
+    selection = option;
+    await h.commands.get(name).handler('', h.context);
+    assert.equal(editor, expected.endsWith(' ') ? expected + 'inspect this' : expected);
+  }
+  for (const args of ['3', '3 --notify', '3 --compact-every 1', '3 --notify --compact-every 1']) {
+    editor = '';
+    inputs = ['inspect this'];
+    await h.commands.get('repeat').handler(args, h.context);
+    assert.equal(editor, `/repeat ${args} inspect this`);
+  }
+  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.entries, []);
+});
+
+test('both flags work in either order and stay out of the prompt', async () => {
+  for (const flags of ['--notify --compact-every 2', '--compact-every 2 --notify']) {
+    const h = createHarness();
+    await h.commands.get('repeat').handler(`6 ${flags} inspect`, h.context);
+    assert.equal(h.entries.at(-1).data.notifyOnFinish, true);
+    assert.equal(h.entries.at(-1).data.prompt, 'inspect');
+    assert.deepEqual(parseRepeatCycleInvocation(`2 3 ${flags}`), { count: 2, total: 6, compactEvery: 2, notifyOnFinish: true });
+  }
+  for (const flags of ['--notify --notify', '--notify=off', '--compact-every 2 --notify --compact-every 3']) {
+    assert.equal(parseRepeatInvocation(`6 ${flags} inspect`), null);
+  }
+});
+
+test('compaction requires a bounded integer and does not enter the prompt', () => {
+  assert.deepEqual(parseRepeatInvocation('5 --compact-every 2 test 3'), { total: 5, compactEvery: 2, prompt: 'test 3' });
+  assert.deepEqual(parseRepeatCycleInvocation('2 3 --compact-every 1'), { count: 2, total: 6, compactEvery: 1 });
+  for (const n of ['0', '-1', '1.5', '201', 'no', '1 --compact-every 2']) {
+    assert.equal(parseRepeatInvocation(`3 --compact-every ${n} test`), null);
+    assert.equal(parseRepeatCycleInvocation(`2 3 --compact-every ${n}`), null);
+  }
+  assert.equal(parseRepeatInvocation('3 --compact-every 1'), null);
+});
+
+test('wait for each scheduled compaction, not after the final turn', async () => {
+  const h = createHarness();
+  const calls = [];
+  h.context.compact = options => calls.push(options);
+  await h.commands.get('repeat-then-notify').handler('6 --compact-every 2 inspect', h.context);
+  for (let i = 1; i <= 6; i++) {
+    assert.equal(h.sent.length, i);
+    assert.doesNotMatch(h.sent.at(-1), /compact-every/);
+    await completeIteration(h, 'working');
+    if (i === 2 || i === 4) {
+      await h.handlers.get('agent_settled')({}, h.context);
+      assert.equal(h.sent.length, i);
+      assert.equal(calls.length, i / 2);
+      calls.at(-1).onComplete({});
+    }
+  }
+  assert.equal(calls.length, 2);
+  assert.match(h.notifications.at(-1).message, /completed/);
+});
+
+test('Ctrl+Q queues only the compact command and shares a scheduled repeat compaction', async () => {
+  const h = createHarness();
+  const calls = [];
+  h.context.compact = options => calls.push(options);
+  const input = (text, streamingBehavior = 'followUp') => h.handlers.get('input')({ source: 'interactive', text, streamingBehavior }, h.context);
+  assert.equal(input('ordinary follow-up'), undefined);
+  assert.equal(input('/compact-other'), undefined);
+  assert.equal(input('/compact', 'steer'), undefined);
+  await h.commands.get('repeat').handler('2 --compact-every 1 work', h.context);
+  assert.deepEqual(input('/compact'), { action: 'handled' });
+  assert.equal(calls.length, 0);
+  await completeIteration(h, 'working');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].customInstructions, undefined);
+  assert.equal(h.sent.length, 1);
+  calls[0].onComplete({});
+  assert.equal(h.sent.length, 2);
+  await completeIteration(h, 'working');
+  assert.equal(calls.length, 1);
+});
+
+test('small sessions skip compaction and retry at the next interval', async () => {
+  const h = createHarness();
+  const branch = [];
+  h.context.sessionManager = { getBranch: () => branch };
+  const calls = [];
+  h.context.compact = options => calls.push(options);
+  await h.commands.get('repeat').handler('3 --compact-every 1 work', h.context);
+  branch.push({ id: 'a', parentId: null, type: 'message', message: { role: 'user', content: 'short' } });
+  await completeIteration(h, 'working');
+  assert.equal(calls.length, 0);
+  assert.equal(h.sent.length, 2);
+  branch.push({ id: 'b', parentId: 'a', type: 'message', message: { role: 'user', content: 'x'.repeat(200000) } });
+  await completeIteration(h, 'working');
+  assert.equal(calls.length, 1);
+  calls[0].onError(Error('Nothing to compact (session too small)'));
+  assert.equal(h.sent.length, 3);
+  await completeIteration(h, 'working');
+  assert.match(h.notifications.at(-1).message, /completed/);
+});
+
+test('compaction failure stops the queue and stale callbacks cannot restart a run', async () => {
+  for (const action of ['error', 'throw', 'cancel', 'replace', 'stop']) {
+    const events = new EventEmitter(), results = [];
+    events.on('narada:repeat-result', r => results.push(r.status));
+    const h = createHarness(events);
+    let cb;
+    h.context.compact = options => { cb = options; if (action === 'throw') throw Error('provider unavailable'); };
+    await h.commands.get('repeat').handler('3 --compact-every 1 work', h.context);
+    await completeIteration(h, action === 'stop' ? 'done [REPEAT_STOP]' : 'work');
+    if (action === 'error') cb.onError(Error('provider unavailable'));
+    if (action === 'cancel') await h.commands.get('repeat-cancel').handler('', h.context);
+    if (action === 'replace') await h.commands.get('repeat').handler('2 new', h.context);
+    if (action === 'stop') assert.equal(cb, undefined);
+    cb?.onComplete({});
+    assert.equal(h.sent.length, action === 'replace' ? 2 : 1);
+    if (action === 'throw' || action === 'error') {
+      assert.deepEqual(results, ['failed']);
+      assert.match(h.notifications.at(-1).message, /compaction failed: provider unavailable/);
+    }
+  }
+});
+
+test('cycle counts each replayed prompt, not groups of prompts', async () => {
+  const h = createHarness();
+  for (const text of ['first', 'second']) await h.handlers.get('input')({ source: 'interactive', text }, h.context);
+  const calls = [];
+  h.context.compact = options => calls.push(options);
+  await h.commands.get('repeat-cycle').handler('2 2 --compact-every 1', h.context);
+  for (let i = 0; i < 4; i++) {
+    await completeIteration(h, 'working');
+    if (i < 3) calls[i].onComplete({});
+  }
+  assert.equal(calls.length, 3);
+  assert.deepEqual(h.sent, ['first', 'second', 'first', 'second']);
 });
 
 test('repeat-cycle snapshots eligible inputs and replays them in order', async () => {
@@ -144,7 +328,11 @@ test('agent-end bell is opt-in and controlled for the current extension process'
     await harness.handlers.get('agent_end')({ messages: [] }, harness.context);
     assert.equal(bellCount, process.platform === 'win32' ? 1 : 0);
     await harness.commands.get('notify-on-agent-end').handler('', harness.context);
-    assert.match(harness.notifications.at(-1).message, /Usage: \/notify-on-agent-end on\\|off/);
+    assert.equal(harness.notifications.at(-1).message, 'Agent-end terminal bell on.');
+    await harness.commands.get('notify-on-agent-end').handler('', harness.context);
+    assert.equal(harness.notifications.at(-1).message, 'Agent-end terminal bell off.');
+    await harness.commands.get('notify-on-agent-end').handler('invalid', harness.context);
+    assert.match(harness.notifications.at(-1).message, /Usage:/);
   } finally {
     process.stdout.write = originalWrite;
   }

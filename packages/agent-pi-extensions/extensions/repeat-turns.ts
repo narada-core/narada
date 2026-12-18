@@ -1,4 +1,30 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, DEFAULT_COMPACTION_SETTINGS, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+// Pi displays compaction errors before it calls onError. Skip the request if
+// keeping the recent messages would leave no earlier message to summarize.
+function nothingToCompact(pi: ExtensionAPI, ctx: ExtensionContext): boolean {
+	if (!ctx.sessionManager?.getBranch) return false;
+	const branch = ctx.sessionManager.getBranch();
+	if (branch.at(-1)?.type === 'compaction') return true;
+	type Budget = { keepRecentTokens?: number };
+	type SettingsAPI = { getSettings?(): { compaction?: Budget & { modelOverrides?: Record<string, Budget> } } };
+	const settings = (pi as SettingsAPI).getSettings?.().compaction;
+	const model = ctx.model;
+	const override = model && settings?.modelOverrides?.[`${model.provider}/${model.id}`];
+	const keep = override?.keepRecentTokens ?? settings?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
+	const { messages } = buildSessionContext(branch);
+	let tokens = 0;
+	for (let i = messages.length - 1; i > 0; i--) {
+		if (messages[i - 1].role === 'compactionSummary') break;
+		tokens += estimateTokens(messages[i]);
+		if (tokens >= keep) return false;
+	}
+	return true;
+}
+
+function skippedCompaction(error: Error) {
+	return /^(?:Compaction failed: )?(?:Nothing to compact \(session too small\)|Already compacted)$/.test(error.message);
+}
 
 type RepeatMode = "repeat" | "traverse";
 
@@ -47,13 +73,39 @@ const TRAVERSAL_PROTOCOL_ID = "marici.issue-tree.turn.v2";
 const INTEGER_TOKEN_PATTERN = /(?<![\p{L}\p{N}_])\d+(?![\p{L}\p{N}_])/gu;
 const TRAVERSAL_BLOCK_PATTERN = /^- (?:ID:\s*)?([^\r\n—]+?)(?:\s+—[^\r\n]*)?[\r\n][\s\S]*?(?=^- (?:ID:\s*)?[^\r\n—]+(?:\s+—[^\r\n]*)?[\r\n]|(?![\s\S]))/gm;
 
-type RepeatInvocation = { total: number; prompt: string };
+type RepeatInvocation = { total: number; prompt: string; compactEvery?: number; notifyOnFinish?: boolean };
+
+function repeatOptions(text: string): { rest: string; compactEvery?: number; notifyOnFinish?: boolean } | null {
+	const notify = /^--notify(?:\s+|$)/;
+	const first = notify.test(text);
+	const option = compactOption(text.replace(notify, ''));
+	if (!option) return null;
+	const last = notify.test(option.rest);
+	const rest = option.rest.replace(notify, '');
+	if ((first && last) || /^--(?:notify|compact-every)(?:\s|=|$)/.test(rest)) return null;
+	return first || last ? { ...option, notifyOnFinish: true, rest } : option;
+}
+
+function compactOption(text: string) {
+	if (!/^--compact-every(?:\s|=|$)/.test(text)) return { rest: text };
+	const match = /^--compact-every\s+(\d+)(?:\s+([\s\S]+))?$/.exec(text);
+	if (!match || !validRepeatCount(Number(match[1]))) return null;
+	const rest = match[2] ?? "";
+	if (/^--compact-every(?:\s|=|$)/.test(rest)) return null;
+	return { compactEvery: Number(match[1]), rest };
+}
 
 export function parseRepeatInvocation(args: string): RepeatInvocation | null {
 	const text = args.trim();
 	if (!text) return null;
 	const explicit = text.match(/^(\d+)\s+([\s\S]+)$/);
-	if (explicit) return { total: Number(explicit[1]), prompt: explicit[2].trim() };
+	if (explicit) {
+		const option = repeatOptions(explicit[2]);
+		if (!option?.rest) return null;
+		const { rest: prompt, ...settings } = option;
+		return { total: Number(explicit[1]), prompt, ...settings };
+	}
+	if (/^--(?:compact-every|notify)(?:\s|=|$)/.test(text)) return null;
 	const integerTokens = [...text.matchAll(INTEGER_TOKEN_PATTERN)];
 	if (integerTokens.length !== 1) return null;
 	return { total: Number(integerTokens[0][0]), prompt: text };
@@ -62,11 +114,118 @@ export function parseRepeatInvocation(args: string): RepeatInvocation | null {
 export const validRepeatCount = (total: number) => Number.isSafeInteger(total) && total >= 1 && total <= MAX_ITERATIONS;
 
 export function parseRepeatCycleInvocation(args: string) {
-	const match = /^(\d+)\s+(\d+)$/.exec(args.trim());
+	const match = /^(\d+)\s+(\d+)(?:\s+([\s\S]+))?$/.exec(args.trim());
 	if (!match) return null;
+	const option = repeatOptions(match[3] ?? "");
+	if (!option || option.rest) return null;
+	const { rest, ...settings } = option;
 	const count = Number(match[1]), cycles = Number(match[2]);
 	const total = count * cycles;
-	return count >= 1 && cycles >= 1 && validRepeatCount(total) ? { count, total } : null;
+	return count >= 1 && cycles >= 1 && validRepeatCount(total) ? { count, total, ...settings } : null;
+}
+
+function compactChoices(total: number) {
+	return [1, 2, 5, 10, 20, 25, 50, 100].filter(n => n < total).map(n => {
+		const times = Math.floor((total - 1) / n);
+		const label = n === 1 ? 'After each iteration except the last' : `Every ${n} iterations`;
+		return { n, label, description: `${times} compaction${times === 1 ? '' : 's'}` };
+	});
+}
+
+// Pi replaces the entire argument prefix, not just the option under the cursor.
+function repeatCompletions(prefix: string, cycle = false, bell = false) {
+	const match = (cycle ? /^(\d+ +\d+) +(.*)$/ : /^(\d+) +(.*)$/).exec(prefix);
+	if (!match) return null;
+	const total = cycle ? parseRepeatCycleInvocation(match[1])?.total : Number(match[1]);
+	if (!total || !validRepeatCount(total)) return null;
+	const leading = /^(--notify|--compact-every +\d+) +/.exec(match[2]);
+	const counts = match[1] + (leading ? ` ${leading[1]}` : '');
+	const partial = match[2].slice(leading?.[0].length ?? 0);
+	const choices = !leading?.[1].startsWith('--compact') && '--compact-every '.startsWith(partial) ? compactChoices(total) : [];
+	const items = choices.map(({ n, label, description }) => ({
+		value: `${counts} --compact-every ${n}${cycle ? '' : ' '}`, label: `--compact-every ${n}`, description: `${label} · ${description}`,
+	}));
+	if (choices.length && choices.length < total - 1 && partial !== '--compact-every ') {
+		items.push({ value: `${counts} --compact-every `, label: '--compact-every …', description: `Enter 1–${total - 1}` });
+	}
+	if (!bell && leading?.[1] !== '--notify' && '--notify'.startsWith(partial)) {
+		items.unshift({ value: `${counts} --notify `, label: '--notify', description: 'Ring once at the end' });
+	}
+	return items.length ? items : null;
+}
+
+async function insertRepeat(ctx: ExtensionContext, prefix: string, cycle: boolean) {
+	const session = ctx.sessionManager.getSessionId();
+	let text = prefix;
+	if (!cycle) {
+		const prompt = (await ctx.ui.input('Prompt to repeat'))?.trim();
+		if (!prompt || session !== ctx.sessionManager.getSessionId()) return false;
+		text += ` ${prompt}`;
+	}
+	if (ctx.ui.getEditorText()) {
+		ctx.ui.notify('The editor contains text. Repeat setup did not replace it.', 'warning');
+		return true;
+	}
+	ctx.ui.setEditorText(text);
+	ctx.ui.notify('Check the command and press Enter to start.', 'info');
+	return true;
+}
+
+async function prepareRepeat(ctx: ExtensionContext, command: string) {
+	const cycle = command === 'repeat-cycle';
+	const session = ctx.sessionManager.getSessionId();
+	const number = async (title: string, max: number) => {
+		while (true) {
+			const text = (await ctx.ui.input(`${title} (1–${max})`))?.trim();
+			if (!text) return;
+			if (/^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= max) return Number(text);
+			ctx.ui.notify(`Enter a whole number from 1 to ${max}.`, 'warning');
+		}
+	};
+	let count = await number(cycle ? 'Number of recent prompts' : 'Number of iterations', MAX_ITERATIONS);
+	if (!count) return;
+	let cycles = cycle ? await number('Number of cycles', Math.floor(MAX_ITERATIONS / count)) : 1;
+	if (!cycles) return;
+	let total = count * cycles;
+	let interval = 0;
+	let notify = command === 'repeat-then-notify';
+	while (ctx.sessionManager.getSessionId() === session) {
+		const bell = `--notify · ${notify ? 'On' : 'Off'} ›`;
+		const compact = total === 1 ? '--compact-every · Increase count to 2 or more ›' : `--compact-every · ${interval ? `Every ${interval} (${Math.floor((total - 1) / interval)} scheduled)` : 'Off'} ›`;
+		const done = 'Insert command';
+		const action = await ctx.ui.select(`Repeat options · ${total} iteration${total === 1 ? '' : 's'}`, [bell, compact, done]);
+		if (!action) return;
+		if (action === done) {
+			if (ctx.sessionManager.getSessionId() !== session) return;
+			const counts = cycle ? `${count} ${cycles}` : `${count}`;
+			const option = interval ? ` --compact-every ${interval}` : '';
+			const name = !notify && command === 'repeat-then-notify' ? 'repeat' : command;
+			const flag = notify && name !== 'repeat-then-notify' ? ' --notify' : '';
+			if (await insertRepeat(ctx, `/${name} ${counts}${flag}${option}`, cycle)) return;
+			continue;
+		}
+		if (action === bell) {
+			const on = 'On · Ring once at the end';
+			const selected = await ctx.ui.select('Notification · --notify', [on, 'Off · No repeat bell']);
+			if (selected) notify = selected === on;
+			continue;
+		}
+		if (total === 1) {
+			const next = await number(cycle ? 'Number of cycles' : 'Number of iterations', MAX_ITERATIONS);
+			if (!next || next === 1) continue;
+			if (cycle) cycles = next;
+			else count = next;
+			total = count * cycles;
+		}
+		const choices = compactChoices(total);
+		const labels = choices.map(c => `${c.label} · ${c.description}`);
+		const options = ['No scheduled compaction', ...labels];
+		if (choices.length < total - 1) options.push('Custom interval…');
+		const choice = await ctx.ui.select(`Context compaction · ${total} iterations`, options);
+		if (!choice) continue;
+		if (choice === options[0]) interval = 0;
+		else interval = choices[labels.indexOf(choice)]?.n ?? await number('Compact every N iterations', total - 1) ?? interval;
+	}
 }
 
 function traversalBlocks(text: string): Map<string, string> {
@@ -257,12 +416,31 @@ export default function (pi: ExtensionAPI) {
 	const recentPrompts: string[] = [];
 	let cycle: string[] | undefined;
 	let cycleWaitingForThreshold = false;
+	let compactEvery = 0;
+	let compactDue = false;
+	let compacting: symbol | undefined;
 
-	pi.on("input", (event) => {
+	function resetCompaction() {
+		compactEvery = 0;
+		compactDue = false;
+		compacting = undefined;
+	}
+
+	let queuedCompact: string | undefined;
+	pi.on("input", (event, ctx) => {
+		// During streaming Pi treats built-in commands as follow-up text.
+		const text = event.text.trim();
+		if (event.source === 'interactive' && 'streamingBehavior' in event && event.streamingBehavior === 'followUp' && /^\/compact(?:\s|$)/.test(text)) {
+			const instructions = text.slice('/compact'.length).trim();
+			queuedCompact = [queuedCompact, instructions].filter(Boolean).join('\n');
+			ctx.ui.setStatus('queued-compact', 'Compaction queued');
+			return { action: 'handled' };
+		}
 		if ((event.source === "interactive" || event.source === "rpc") && event.text.trim() && !event.text.trimStart().startsWith("/") && !event.images?.length) {
 			recentPrompts.push(event.text);
 			if (recentPrompts.length > MAX_ITERATIONS) recentPrompts.shift();
 		}
+		return undefined;
 	});
 
 	function persist(): void {
@@ -290,7 +468,8 @@ export default function (pi: ExtensionAPI) {
 		pi.events?.emit("narada:repeat-result", { generation: state.generation, prompt: state.prompt, status, reason });
 	}
 
-	function finish(ctx: ExtensionContext, reason: string, outcome: "finished" | "aborted" = reason === "cancelled" ? "aborted" : "finished"): void {
+	function finish(ctx: ExtensionContext, reason: string, outcome: "finished" | "aborted" | "failed" = reason === "cancelled" ? "aborted" : "finished"): void {
+		resetCompaction();
 		const notifyOnFinish = consumeFinishNotification();
 		inboxPollController?.abort();
 		inboxPollController = undefined;
@@ -303,12 +482,13 @@ export default function (pi: ExtensionAPI) {
 		lastAssistantStopReason = "";
 		persist();
 		updateStatus(ctx);
-		ctx.ui.notify(`Repeat stopped: ${reason}`, "info");
+		ctx.ui.notify(`Repeat stopped: ${reason}`, outcome === "failed" ? "error" : "info");
 		if (notifyOnFinish) emitWindowsTerminalBell(ctx);
 		reportRepeatResult(outcome, reason);
 	}
 
 	function supersedeActiveRun(ctx: ExtensionContext): number {
+		resetCompaction();
 		cycle = undefined;
 		cycleWaitingForThreshold = false;
 		inboxPollController?.abort();
@@ -329,7 +509,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function dispatchNext(ctx: ExtensionContext): Promise<void> {
-		if (disposed || !state.active || dispatching || awaitingAgentStart || iterationStarted) return;
+		if (disposed || !state.active || dispatching || awaitingAgentStart || iterationStarted || compacting) return;
 		if (state.stopRequested) {
 			finish(ctx, "cancelled");
 			return;
@@ -339,6 +519,26 @@ export default function (pi: ExtensionAPI) {
 				? `budget exhausted; traversal remains resumable${state.activeLeaf ? ` at ${state.activeLeaf}` : ""}`
 				: "completed";
 			finish(ctx, resumable);
+			return;
+		}
+
+		if (compactDue) {
+			if (!ctx.isIdle()) return;
+			compactDue = false;
+			const ticket = compacting = Symbol();
+			const done = (error?: Error) => {
+				if (ticket !== compacting || disposed || !state.active) return;
+				compacting = undefined;
+				if (error && !skippedCompaction(error)) finish(ctx, `compaction failed: ${error.message}`, "failed");
+				else if (ctx.isIdle()) void dispatchNext(ctx);
+			};
+			// Return from agent_settled before Pi finishes its abort/idle handshake.
+			try {
+				if (nothingToCompact(pi, ctx)) done();
+				else ctx.compact({ onComplete: () => done(), onError: done });
+			} catch (error) {
+				done(error instanceof Error ? error : new Error(String(error)));
+			}
 			return;
 		}
 
@@ -443,6 +643,10 @@ export default function (pi: ExtensionAPI) {
 		inboxPollController = undefined;
 		runtimeGeneration += 1;
 		disposed = false;
+		queuedCompact = undefined;
+		ctx.ui.setStatus('queued-compact', undefined);
+		resetCompaction();
+		cycleWaitingForThreshold = false;
 		dispatching = false;
 		state = emptyState();
 		recentPrompts.length = 0;
@@ -470,6 +674,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		disposed = true;
+		resetCompaction();
 		runtimeGeneration += 1;
 		inboxPollController?.abort();
 		inboxPollController = undefined;
@@ -537,7 +742,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	function holdCycle(event: object, ctx: ExtensionContext): boolean {
-		if (!cycle || state.nextIteration > state.total) return false;
+		if ((!cycle && !compactDue && !cycleWaitingForThreshold) || state.nextIteration > state.total) return false;
 		const decision: { status?: "wait" | "paused" | "ready" } = {};
 		pi.events?.emit("narada:repeat-cycle-settled", { event, ctx, reply: (status: typeof decision.status) => { decision.status = status; } });
 		if (decision.status === "wait") {
@@ -554,7 +759,36 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("agent_settled", async (event, ctx) => {
-		if (disposed || !state.active) return;
+		if (!disposed && queuedCompact !== undefined && ctx.isIdle()) {
+			const customInstructions = queuedCompact || undefined;
+			queuedCompact = undefined;
+			ctx.ui.setStatus('queued-compact', undefined);
+			if (!('aborted' in event && event.aborted)) {
+				const runtime = runtimeGeneration, generation = state.generation;
+				const resume = (error?: Error) => {
+					if (disposed || runtime !== runtimeGeneration || generation !== state.generation) return;
+					if (error && !skippedCompaction(error) && state.active) finish(ctx, `compaction failed: ${error.message}`, 'failed');
+					else void settleRepeat(event, ctx, true);
+				};
+				if (nothingToCompact(pi, ctx)) {
+					ctx.ui.notify('Compaction skipped. The session is too small.', 'info');
+					return settleRepeat(event, ctx, true);
+				}
+				// Do not await compaction inside Pi's settlement handler.
+				try {
+					ctx.compact({ customInstructions, onComplete: () => resume(), onError: resume });
+				} catch (error) {
+					ctx.ui.notify(String(error), 'error');
+					resume(error instanceof Error ? error : new Error(String(error)));
+				}
+				return;
+			}
+		}
+		return settleRepeat(event, ctx, false);
+	});
+
+	async function settleRepeat(event: object, ctx: ExtensionContext, compactHandled: boolean) {
+		if (disposed || !state.active || compacting) return;
 		if (!iterationStarted) {
 			if (!holdCycle(event, ctx)) await dispatchNext(ctx);
 			return;
@@ -579,13 +813,22 @@ export default function (pi: ExtensionAPI) {
 			finish(ctx, reason);
 			return;
 		}
+		compactDue = !compactHandled && compactEvery > 0 && state.nextIteration <= state.total && (state.nextIteration - 1) % compactEvery === 0;
 		if (!holdCycle(event, ctx)) await dispatchNext(ctx);
-	});
+	}
 
 	async function startRepeat(args: string, ctx: ExtensionContext, notifyOnFinish: boolean, commandName: string): Promise<void> {
+		if (ctx.hasUI && ctx.mode === 'tui') {
+			if (!args.trim()) return prepareRepeat(ctx, commandName);
+			const prefix = /^(\d+)(?:\s+([\s\S]+))?$/.exec(args.trim());
+			if (prefix && validRepeatCount(Number(prefix[1])) && repeatOptions(prefix[2] ?? '')?.rest === '') {
+				await insertRepeat(ctx, `/${commandName} ${args.trim()}`, false);
+				return;
+			}
+		}
 		const invocation = parseRepeatInvocation(args);
 		if (!invocation) {
-			ctx.ui.notify(`Usage: /${commandName} <1-200> <prompt> | /${commandName} <text containing exactly one integer>`, "warning");
+			ctx.ui.notify(`Usage: /${commandName} <1-200> [--notify] [--compact-every N] <prompt> | /${commandName} <text containing exactly one integer>`, "warning");
 			return;
 		}
 		const { total, prompt } = invocation;
@@ -594,7 +837,8 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		const generation = supersedeActiveRun(ctx);
-		state = { ...emptyState(), active: true, mode: "repeat", prompt, total, notifyOnFinish, generation };
+		compactEvery = invocation.compactEvery ?? 0;
+		state = { ...emptyState(), active: true, mode: "repeat", prompt, total, notifyOnFinish: notifyOnFinish || !!invocation.notifyOnFinish, generation };
 		persist();
 		updateStatus(ctx);
 		if (ctx.isIdle()) await dispatchNext(ctx);
@@ -602,29 +846,32 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("notify-on-agent-end", {
-		description: "Enable or disable a terminal bell when an agent turn ends (current Pi process only)",
+		description: "Toggle the agent-end terminal bell for this Pi process, or set it with on/off",
 		handler: async (args, ctx) => {
 			const choice = args.trim().toLowerCase();
-			if (choice !== "on" && choice !== "off") {
-				ctx.ui.notify("Usage: /notify-on-agent-end on|off", "warning");
+			if (choice && choice !== "on" && choice !== "off") {
+				ctx.ui.notify("Usage: /notify-on-agent-end [on|off] (no argument toggles)", "warning");
 				return;
 			}
-			notifyOnAgentEnd = choice === "on";
-			ctx.ui.notify(`Agent-end terminal bell ${choice}.`, "info");
+			notifyOnAgentEnd = choice ? choice === "on" : !notifyOnAgentEnd;
+			ctx.ui.notify(`Agent-end terminal bell ${notifyOnAgentEnd ? "on" : "off"}.`, "info");
 		},
 	});
 
 	pi.registerCommand("repeat", {
-		description: "Run one prompt for N sequential substantive turns",
+		description: "Repeat a prompt. Run without arguments to set the count, notification and compaction.",
+		getArgumentCompletions: prefix => repeatCompletions(prefix),
 		handler: (args, ctx) => startRepeat(args, ctx, false, "repeat"),
 	});
 
 	pi.registerCommand("repeat-cycle", {
-		description: "Replay recent text prompts in order for N cycles. Run without arguments for help.",
+		description: "Replay recent prompts. Run without arguments to set cycles, notification and compaction.",
+		getArgumentCompletions: prefix => repeatCompletions(prefix, true),
 		handler: async (args, ctx) => {
+			if (!args.trim() && ctx.hasUI && ctx.mode === 'tui') return prepareRepeat(ctx, 'repeat-cycle');
 			const invocation = parseRepeatCycleInvocation(args);
 			if (!invocation) {
-				ctx.ui.notify(`Usage: /repeat-cycle <previous-prompts> <cycles> (maximum ${MAX_ITERATIONS} total runs). Example: /repeat-cycle 3 5`, "info");
+				ctx.ui.notify(`Usage: /repeat-cycle <previous-prompts> <cycles> [--notify] [--compact-every N] (maximum ${MAX_ITERATIONS} total runs). Example: /repeat-cycle 3 5`, "info");
 				return;
 			}
 			const { count, total } = invocation;
@@ -641,8 +888,9 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const generation = supersedeActiveRun(ctx);
+			compactEvery = invocation.compactEvery ?? 0;
 			cycle = prompts.slice(-count);
-			state = { ...emptyState(), active: true, mode: "repeat", prompt: cycle[0]!, total, generation };
+			state = { ...emptyState(), active: true, mode: "repeat", prompt: cycle[0]!, total, notifyOnFinish: !!invocation.notifyOnFinish, generation };
 			persist();
 			updateStatus(ctx);
 			if (ctx.isIdle()) await dispatchNext(ctx);
@@ -651,7 +899,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("repeat-then-notify", {
-		description: "Run N sequential substantive turns and emit one Windows terminal bell when settled",
+		description: "Repeat with notification on by default. Run without arguments for options.",
+		getArgumentCompletions: prefix => repeatCompletions(prefix, false, true),
 		handler: (args, ctx) => startRepeat(args, ctx, true, "repeat-then-notify"),
 	});
 
@@ -739,7 +988,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			state.stopRequested = true;
 			persist();
-			if (ctx.isIdle()) finish(ctx, "cancelled");
+			if (compacting || ctx.isIdle()) finish(ctx, "cancelled");
 			else ctx.ui.notify("Cancellation requested.", "info");
 		},
 	});
@@ -753,7 +1002,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			ctx.ui.notify(
-				`${state.mode} active: ${state.nextIteration - 1}/${state.total} dispatched${state.activeLeaf ? `; leaf ${state.activeLeaf}` : ""}.`,
+				`${state.mode} active: ${state.nextIteration - 1}/${state.total} dispatched${compactEvery ? `; compact every ${compactEvery}${compacting ? " (compacting)" : ""}` : ""}${state.activeLeaf ? `; leaf ${state.activeLeaf}` : ""}.`,
 				"info",
 			);
 		},

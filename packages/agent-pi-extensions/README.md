@@ -61,6 +61,10 @@ copy. If the snippet is deleted, the trigger shows **Missing snippet** and does
 not send a follow-up. Existing snippets remain readable and migrate to the
 ID-based store on the next snippet change.
 
+## Queue a compaction during a reply
+
+Type `/compact` with optional instructions. Press **Ctrl+Q** on Windows or **Alt+Enter** on other platforms. The status line shows **Compaction queued**. The repeat extension runs the command after Pi finishes the current run and any pending messages. It does not send the command as a prompt. If you abort the run, Pi cancels the request.
+
 ## Experimental work queue (Pi 1.7)
 
 Test in a separate profile with Repeat loaded. Disable Ledger and any other
@@ -85,15 +89,28 @@ Up-arrow history. The integration probe is `test/pi-queue-probe.mjs` with
 commands:
 
 ```text
-/repeat <1-200> <prompt>
+/repeat <1-200> [--notify] [--compact-every N] <prompt>
 /repeat <text containing exactly one integer>
-/repeat-then-notify <1-200> <prompt>
+/repeat-then-notify <1-200> [--compact-every N] <prompt>
+/repeat-cycle <previous-prompts> <cycles> [--notify] [--compact-every N]
 /repeat-then-notify <text containing exactly one integer>
 /traverse-issue-tree <1-200> [root objective]
 /traverse-resume [1-200]
 /repeat-cancel
 /repeat-status
 ```
+
+**Select repeat options without typing flags.** Run `/repeat`, `/repeat-then-notify` or `/repeat-cycle` without arguments. Enter the count (for a cycle, enter the number of prompts and cycles). In **Repeat options**, select:
+
+- **--notify** → **On** or **Off**. On requests one terminal bell at the end. `/repeat-then-notify` starts with On. If you select Off, Pi inserts `/repeat` instead.
+- **--compact-every** → **No scheduled compaction**, a preset or **Custom interval**. Each preset shows the number of compactions. Pi compacts only between iterations. For one iteration, select **--compact-every** to increase the count first.
+- **Insert command** to put the settings in the editor. For example: `/repeat 20 --notify --compact-every 5`. You can also type the flags in either order before the prompt.
+
+For a repeat, enter the prompt when Pi asks for it. For a cycle, Pi uses the previous prompts. Check the complete command in the editor. Press Enter to start. Esc in a submenu returns to **Repeat options**. Esc in **Repeat options** cancels setup. To select an interval directly in the editor, type the count and a space (both counts for a cycle), use ↑ or ↓ and press Tab. You can also continue typing your prompt without selecting anything.
+
+Use `--compact-every N` (1–200) to compact the session after each group of N completed iterations. For example, `/repeat-then-notify 20 --compact-every 5 Continue implementation` compacts after iterations 5, 10 and 15. Use `1` to compact after each iteration except the last. `/repeat-cycle` counts each replayed prompt, not each group. Tool calls and context follow-ups do not count. Without the option, Pi's usual compaction settings apply.
+
+The next iteration waits for compaction to finish. If the session is too small, the repeat continues without compaction. Pi checks again at the next scheduled interval. Other compaction failures stop the run and show the error. `/repeat-cancel` stops further iterations but does not undo compaction already in progress.
 
 For `/repeat` and `/repeat-then-notify`, the one-argument form treats the
 whole argument as the prompt and extracts its turn count only when it contains

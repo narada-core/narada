@@ -84,7 +84,15 @@ export function rankSlashCommands(current: Provider, recent: () => Map<string, n
 			if (!items.length) return null;
 			const ranks = recent();
 			const rank = (name: string) => ranks.get(name) ?? 0;
-			return { ...result, items: [...items].sort((a, b) => rank(b.value) - rank(a.value)) };
+			const query = result.prefix.slice(1).toLowerCase();
+			const matchClass = (name: string) => {
+				const value = name.toLowerCase();
+				if (value === query) return 0;
+				if (value.startsWith(query)) return 1;
+				return value.includes(query) ? 2 : 3;
+			};
+			return { ...result, items: [...items].sort((a, b) =>
+				matchClass(a.value) - matchClass(b.value) || rank(b.value) - rank(a.value)) };
 		},
 		applyCompletion: (...args) => current.applyCompletion(...args),
 		shouldTriggerFileCompletion: (...args) => current.shouldTriggerFileCompletion?.(...args) ?? true,

@@ -101,6 +101,17 @@ test('indexed resume keeps only its public command in slash autocomplete', async
   assert.equal(matches.length, 3);
 });
 
+test('match class takes priority over last use for slash commands', async () => {
+  const names = ['compact-output', 'scoped-models', 'model', 'models', 'show-more'];
+  const matches = names.map(value => ({ value, label: value }));
+  const recent = new Map([['models', 1], ['scoped-models', 2], ['show-more', 3], ['compact-output', 4]]);
+  const provider = rankSlashCommands({ getSuggestions: ([prefix]) => ({ prefix, items: matches }) }, () => recent);
+  const list = async prefix => (await provider.getSuggestions([prefix], 0, prefix.length, options)).items.map(x => x.value);
+  assert.deepEqual(await list('/mo'), ['models', 'model', 'show-more', 'scoped-models', 'compact-output']);
+  assert.equal((await list('/MODEL'))[0], 'model');
+  assert.deepEqual(await list('/'), ['compact-output', 'show-more', 'scoped-models', 'models', 'model']);
+});
+
 test('argument and forced path completion are unchanged', async () => {
   const result = { items, prefix: '/s' };
   const provider = rankSlashCommands({ getSuggestions: () => result, applyCompletion: (...args) => args, shouldTriggerFileCompletion: () => false }, () => new Map([['snippet', 1]]));

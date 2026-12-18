@@ -34,9 +34,11 @@ longer updates the resume index by default.
 
 ## Recently used slash commands (Pi 1.8)
 
-The installed package loads this extension by default. Submit `/snippet`,
-then type `/s`. Pi shows matching commands in order of
-last submission, newest first. Unused matches keep Pi's normal order. Path
+The installed package loads this extension by default. Type `/mo` to see
+commands that start with `mo` before commands such as `/scoped-models`.
+Pi shows exact matches first, then prefix matches, then other substring
+matches, then fuzzy matches. In each group, Pi shows the most recently
+used commands first. Unused matches keep Pi's normal order. Path
 and command-argument completion do not change. Pi saves up to 256 command
 names in `recent-slash-commands.sqlite` in the Pi agent directory. The order
 survives `/reload` and restart. Command arguments are not saved. Load this

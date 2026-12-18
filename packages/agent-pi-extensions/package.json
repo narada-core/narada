@@ -5,6 +5,7 @@
   "type": "module",
   "files": [
     "extensions",
+    "communication",
     "test",
     "README.md",
     "package.json"

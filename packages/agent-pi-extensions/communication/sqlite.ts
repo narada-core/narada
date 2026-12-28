@@ -87,11 +87,9 @@ export function openWorkspace(path: string, operator: string) {
     // A missing outcome means unknown, not permission to repeat the request.
     // The host retains these methods; a participant never receives the run log.
     const owned = new Set<string>();
-    function startNext<T extends { actor: string; room: string; inputs: string[] }>(select: () => T | undefined) {
-      // Selection, policy reads and the input receipt share one SQLite snapshot.
-      const started = transaction(() => {
-        const job = select();
-        if (!job) return;
+    function startBatch<T extends { actor: string; room: string; inputs: string[] }>(select: () => T[]) {
+      // Reserve the whole batch in one snapshot before any adapter can publish.
+      const started = transaction(() => select().map(job => {
         const { actor, room, inputs } = job;
         const id = randomUUID();
         const visible = new Set(workspace.bind(actor).open(room).map(row => row.publication));
@@ -99,15 +97,21 @@ export function openWorkspace(path: string, operator: string) {
         db.prepare('INSERT INTO run_starts(id, actor, room, inputs) VALUES (?, ?, ?, ?)')
           .run(id, actor, room, JSON.stringify(inputs));
         return { id, job };
-      });
-      if (started) {
-        owned.add(started.id);
-        activeRuns.add(started.id);
+      }));
+      for (const { id } of started) {
+        owned.add(id);
+        activeRuns.add(id);
       }
       return started;
     }
+    function startNext<T extends { actor: string; room: string; inputs: string[] }>(select: () => T | undefined) {
+      return startBatch(() => {
+        const job = select();
+        return job ? [job] : [];
+      })[0];
+    }
     const runs = {
-      startNext,
+      startBatch, startNext,
       start(actor: string, room: string, inputs: string[]) {
         return startNext(() => ({ actor, room, inputs }))!.id;
       },

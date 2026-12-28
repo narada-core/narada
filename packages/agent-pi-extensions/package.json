@@ -6,18 +6,25 @@
   "files": [
     "extensions",
     "communication",
+    "distribution",
+    "patches",
     "test",
+    "INSTALL.md",
     "README.md",
     "package.json"
   ],
   "pi": {
     "extensions": [
       "./extensions/repeat-turns.ts",
+      "./extensions/auto-response.ts",
       "./extensions/command-visibility.ts",
       "./extensions/on-context-threshold.ts",
       "./extensions/snippet.ts",
       "./extensions/prompt-history.ts",
       "./extensions/after-compaction.ts",
+      "./extensions/auto-compact.ts",
+      "./extensions/idle-compaction.ts",
+      "./extensions/scheduler.ts",
       "./extensions/recent-slash-commands.ts",
       "./extensions/turn-duration.ts",
       "./extensions/session-bookmarks.ts",
@@ -30,15 +37,14 @@
     "test:participant-cache": "node test/participant-cache-session.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
-  "dependencies": {
-    "typebox": "1.1.38"
-  },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.10.0"
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
     "tsx": "^4.21.0",
+    "typebox": "1.1.38",
     "typescript": "^5.3.0"
   },
   "description": "Narada-owned Pi carrier extensions for bounded repeat and traversal workflows",

@@ -81,6 +81,9 @@ test('picker returns to the right row after operations and cancellations', async
       return result;
     },
   } };
+  await run('', ctx);
+  assert.deepEqual(actions, []);
+  actions.push(['No saved triggers', '\x1b']);
   await run('list', ctx);
   assert.deepEqual(actions, []);
 });

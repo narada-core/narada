@@ -8,11 +8,13 @@ import { join } from 'node:path';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { probe, sessions } from './participant-session-probe.mjs';
 import { participantSessions } from '../extensions/participant-sessions.ts';
+import { participantFiles } from '../extensions/participant-files.ts';
+import { effective } from '../extensions/participant-settings.ts';
 
 import { publicationPolicy } from '../communication/publication.ts';
 import { include, newRow, participantUsage } from '../extensions/participant-usage.ts';
 
-async function fixture(t, respond, { contextWindow = 128000, tokens = () => 100 } = {}) {
+async function fixture(t, respond, { contextWindow = 128000, tokens = () => 100, capped = false } = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     let body = '';
@@ -27,7 +29,7 @@ async function fixture(t, respond, { contextWindow = 128000, tokens = () => 100 
       { index: 0, id: `call${requests.length}`, type: 'function', function: answer },
     ] } : { role: 'assistant', content: answer };
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    for (const [delta, finish_reason] of [[response, null], [{}, tool ? 'tool_calls' : 'stop']]) {
+    for (const [delta, finish_reason] of [[response, null], [{}, capped ? 'length' : tool ? 'tool_calls' : 'stop']]) {
       const count = tokens(requests.length);
       const usage = finish_reason ? { prompt_tokens: count, completion_tokens: 10, total_tokens: count + 10, prompt_tokens_details: { cached_tokens: 40 } } : undefined;
       res.write(`data: ${JSON.stringify({ id: 'local', object: 'chat.completion.chunk', model: 'probe', choices: [{ index: 0, delta, finish_reason }], usage })}\n\n`);
@@ -46,6 +48,21 @@ async function fixture(t, respond, { contextWindow = 128000, tokens = () => 100 
   const model = runtime.getModel('local', 'probe');
   return { runtime, model, requests };
 }
+
+test('only accepted partial posts retain the public input, never the raw proposal', async t => {
+  const { runtime, model, requests } = await fixture(t, () => 'fragment-819', { capped: true });
+  const driver = participantSessions(tmpdir(), async () => runtime);
+  t.after(() => driver.close());
+  const send = content => driver.run({ actor: 'A', model, channel: 'public', routing: true,
+    systemPrompt: 'test', content, tools: [], options: {}, meter: { options: {}, record() {} },
+    check() {}, allowed: () => false, accept: () => content !== 'reject-513' });
+  assert.equal((await send('retain-932')).stopReason, 'length');
+  await send('reject-513');
+  await send('follow up');
+  const history = JSON.stringify(requests.at(-1).messages);
+  assert.match(history, /retain-932/);
+  assert.doesNotMatch(history, /fragment-819|reject-513/);
+});
 
 for (const channel of ['public', 'private']) test(`Pi compacts ${channel} history with native settings and separate accounting`, async t => {
   const { runtime, model, requests } = await fixture(t, (_, n) => n === 4 ? 'summary-407' : `answer-${n}`,
@@ -76,6 +93,95 @@ for (const channel of ['public', 'private']) test(`Pi compacts ${channel} histor
   }
 });
 
+for (const automatic of [false, true]) test(`routed public fact survives rollback and ${automatic ? 'automatic' : 'manual'} compaction`, async t => {
+  const fact = 'orchid-491';
+  const { runtime, model, requests } = await fixture(t, (data, n) => {
+    if (n === 2) return 'private-reply-918';
+    if (n === 3) return new Error('failed request');
+    const remembered = JSON.stringify(data.messages).includes(fact);
+    if (n === 6) return remembered ? `Retained fact: ${fact}` : 'Fact missing';
+    if (n === 7) return remembered ? fact : 'Unknown';
+    return `unapproved-draft-${n}`;
+  }, { contextWindow: 60000, tokens: n => automatic && n === 5 ? 59900 : 100 });
+  const driver = participantSessions(tmpdir(), async () => runtime);
+  t.after(() => driver.close());
+  const outputs = [], summaries = [];
+  const meter = { options: {}, record(_, reply) { outputs.push(reply.usage.output); },
+    compaction(_, usage) { summaries.push(usage.output); } };
+  const send = (content, channel = 'public') => driver.run({ actor: 'A', model, channel, content,
+    systemPrompt: 'test', routing: channel === 'public', options: {}, tools: [], check() {}, allowed: () => false, meter });
+  const pad = 'a '.repeat(20000);
+  await send(`Remember ${fact}. ${pad}`);
+  await send('private-question-917', 'private');
+  assert.equal((await send('discard-this-input')).stopReason, 'error');
+  await send(`next ${pad}`);
+  await send(`last ${pad}`);
+  if (!automatic) assert.equal(await driver.compact('A', 'public', meter, AbortSignal.timeout(5000), 90), 'compacted');
+  assert.equal(requests.length, 6);
+  assert.ok(!JSON.stringify(requests[5].messages).includes('unapproved-draft'), 'proposal in summary request');
+  const reply = await send('What was the fact?');
+  assert.equal(requests.length, 7);
+  for (const i of [3, 4, 5, 6]) {
+    const body = JSON.stringify(requests[i].messages);
+    assert.ok(!/private-|unapproved-draft|discard-this-input/.test(body), `restricted text in request ${i + 1}`);
+    assert.equal(body.split(fact).length - 1, 1, `fact count in request ${i + 1}`);
+  }
+  assert.ok(JSON.stringify(requests[6].messages).includes('Retained fact:'), 'next request must use the summary');
+  assert.equal(reply.content[0].text, fact);
+  assert.deepEqual(summaries, [10]);
+  assert.deepEqual(outputs.filter(Boolean), [10, 10, 10, 10, 10]);
+});
+
+for (const automatic of [false, true]) test(`verified public input survives an incomplete ${automatic ? 'automatic' : 'manual'} summary`, async t => {
+  const { runtime, model, requests } = await fixture(t, (_, n) => n === 4 ? 'Summary without the identifiers.' : 'proposal-934',
+    { contextWindow: 60000, tokens: n => automatic && n === 3 ? 59900 : 100 });
+  const driver = participantSessions(tmpdir(), async () => runtime);
+  t.after(() => driver.close());
+  const send = (content, facts = []) => driver.run({ actor: 'A', model, channel: 'public', routing: true, content,
+    recall: { facts, tooLarge: () => assert.fail('small facts must fit') }, systemPrompt: 'test', options: {},
+    tools: [], check() {}, allowed: () => false, meter: { options: {}, record() {} } });
+  const pad = 'a '.repeat(20000);
+  const facts = [{ author: 'B', text: 'orchid-512' }, { author: 'O', text: 'violet-201' }];
+  await send(`orchid-512 violet-201 unverified-123 ${pad}`, facts);
+  await send(`padding ${pad}`);
+  await send(`recent-987 ${pad}`, [{ author: 'O', text: 'recent-987' }]);
+  if (!automatic) assert.equal(await driver.compact('A', 'public', { options: {} }, AbortSignal.timeout(5000), 90), 'compacted');
+  await send('first check');
+  await send('second check');
+  assert.equal(requests.length, 6);
+  for (const request of requests.slice(4)) {
+    const body = JSON.stringify(request.messages);
+    assert.match(body, /Summary without the identifiers/);
+    for (const fact of ['orchid-512', 'violet-201', 'recent-987']) assert.equal(body.split(fact).length - 1, 1, fact);
+    assert.doesNotMatch(body, /proposal-934|unverified-123/);
+    const row = request.messages.find(m => JSON.stringify(m).includes('orchid-512'));
+    assert.deepEqual(JSON.parse(row.content).earlierPublicAuthors, ['B', 'O']);
+  }
+  driver.reset('A', 'public');
+  await send('after revocation');
+  assert.doesNotMatch(JSON.stringify(requests.at(-1)), /orchid-512|violet-201|recent-987/);
+});
+
+test('oversized public recall reports the limit and keeps the generated summary', async t => {
+  const { runtime, model, requests } = await fixture(t, (_, n) => n === 4 ? 'short-summary' : 'proposal',
+    { contextWindow: 60000, tokens: n => n === 3 ? 59900 : 100 });
+  const driver = participantSessions(tmpdir(), async () => runtime);
+  t.after(() => driver.close());
+  let warnings = 0;
+  const send = (content, facts = []) => driver.run({ actor: 'A', model, channel: 'public', routing: true, content,
+    recall: { facts, tooLarge() { warnings++; } }, systemPrompt: 'test', options: {}, tools: [], check() {},
+    allowed: () => false, meter: { options: {}, record() {} } });
+  const pad = 'a '.repeat(20000);
+  const text = `large-input-718 ${pad}`;
+  await send(text, [{ author: 'O', text }]);
+  await send(pad);
+  await send(pad);
+  await send('next');
+  assert.equal(warnings, 1);
+  assert.match(JSON.stringify(requests[4]), /short-summary/);
+  assert.doesNotMatch(JSON.stringify(requests[4]), /large-input-718/);
+});
+
 test('manual compaction keeps histories and summary usage separate', async t => {
   const { runtime, model, requests } = await fixture(t, (_, n) => `result-${n}`);
   const driver = participantSessions(tmpdir(), async () => runtime);
@@ -88,6 +194,7 @@ test('manual compaction keeps histories and summary usage separate', async t => 
     const compact = () => driver.compact('A', channel, meter(channel), AbortSignal.timeout(5000), 90);
     assert.equal(await compact(), 'no history');
     for (let i = 0; i < 3; i++) await send(channel, `${channel}-turn-${i} ` + 'a '.repeat(20000));
+    assert.equal(await driver.compact('A', channel, meter(channel), AbortSignal.timeout(5000), 90, 20), 'below minimum');
     assert.equal(await compact(), 'compacted');
     assert.equal(await compact(), 'already compacted');
     await send(channel, 'follow up');
@@ -124,6 +231,27 @@ test('only a successful overflow compaction can retry a failed provider attempt'
     assert.equal(requests.length, 5);
     assert.match(JSON.stringify(requests[4].messages), /overflow-summary/);
     assert.match(JSON.stringify(requests[4].messages), /retry-once/);
+  });
+});
+
+test('public reset leaves a running private request and its history intact', async t => {
+  let driver;
+  const { runtime, model, requests } = await fixture(t, (_, n) => {
+    if (n === 3) driver.reset('A', 'public');
+    return `reply-${n}`;
+  });
+  await sessions(runtime, model, async (send, instance) => {
+    driver = instance;
+    await send({ messages: [{ author: 'P', text: 'public-before' }] });
+    await send({ question: 'private-before' });
+    await send({ question: 'private-during' });
+    await send({ question: 'private-after' });
+    await send({ messages: [{ author: 'O', text: 'public-after' }] });
+    const dm = JSON.stringify(requests[3]);
+    assert.match(dm, /private-before/);
+    assert.match(dm, /reply-3/);
+    assert.doesNotMatch(dm, /public-before/);
+    assert.doesNotMatch(JSON.stringify(requests[4]), /public-before|private-|reply-/);
   });
 });
 
@@ -231,6 +359,98 @@ test('authorized evidence and previews persist until reset, but private replies 
   assert.match(inputs[6], /reply-4/);
   assert.doesNotMatch(inputs[6], /other-participant|remember-me|reply-[12356]|temporary-731|preview-732/);
   for (const input of inputs.slice(7)) assert.doesNotMatch(input, /remember-me|reply-|temporary-731|preview-732|private-733|follow-up/);
+});
+
+test('routed read evidence survives a turn but not removal of the read capability', async t => {
+  const { runtime, model, requests } = await fixture(t, (_, n) => n === 1
+    ? { name: 'read', arguments: '{}' } : `rejected-proposal-${n}`);
+  const driver = participantSessions(tmpdir(), async () => runtime);
+  t.after(() => driver.close());
+  let reads = 0;
+  const read = { name: 'read', label: 'Read', description: 'Synthetic evidence',
+    parameters: { type: 'object', properties: {} }, async execute() {
+      reads++;
+      return { content: [{ type: 'text', text: 'file-marker-451' }], details: {} };
+    } };
+  const send = (content, tools) => driver.run({ actor: 'A', model, channel: 'public', routing: true,
+    systemPrompt: 'test', content, tools, options: {}, meter: { options: {}, record() {} },
+    check() {}, allowed: () => !reads });
+  await send('inspect', [read]);
+  await send('follow up', [read]);
+  await send('access removed', []);
+  assert.equal(reads, 1);
+  assert.equal(requests.length, 4);
+  assert.deepEqual(requests.map(r => r.messages.filter(m => m.role === 'tool' && m.content === 'file-marker-451').length), [0, 1, 1, 0]);
+  assert.doesNotMatch(JSON.stringify(requests), /rejected-proposal/);
+  assert.doesNotMatch(JSON.stringify(requests[3]), /inspect|file-marker|follow up/);
+});
+
+for (const saved of [false, true]) test(`file revocation clears both HTTP histories before regrant: ${saved ? 'saved' : 'new'} grant`, { timeout: 15000 }, async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'pi-regrant-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, 'public.txt'), 'public-file-473');
+  await writeFile(join(cwd, 'private.txt'), 'private-file-474');
+  const continuation = Promise.withResolvers();
+  const { runtime, model, requests } = await fixture(t, (request, n) => {
+    if (n === 10) { continuation.resolve(request); return; } // Hold the file result at the provider.
+    if ([1, 3, 9].includes(n)) return { name: 'read', arguments: JSON.stringify({ path: n === 3 ? 'private.txt' : 'public.txt' }) };
+    if (n === 2) return 'discarded-draft-475';
+    if (n === 4) return 'private-reply-476';
+    return 'OK';
+  });
+  const driver = participantSessions(cwd, async () => runtime);
+  t.after(() => driver.close());
+  const pi = { getActiveTools: () => ['read'], getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }] };
+  const files = participantFiles(pi, { cwd }, () => true, driver, saved ? ['A'] : []);
+  const grant = confirm => files.grant('A', 'A', { confirm: async () => confirm });
+  if (!saved) assert.equal(await grant(true), true);
+  const send = (channel, content) => files.request('A', model, 'test', [], content,
+    new AbortController().signal, true, { options: {}, record() {} }, effective({ evidence: 'off' }), channel, () => true);
+  const proposal = await send('public', 'public-question-477');
+  assert.equal(proposal.content[0].text, 'discarded-draft-475');
+  // Do not publish the returned proposal. Inspect the subsequent HTTP bodies.
+  await send('private', 'private-question-478');
+  await send('public', 'public follow-up');
+  await send('private', 'private follow-up');
+  const bodies = requests.map(r => JSON.stringify(r));
+  assert.equal(bodies.length, 6);
+  assert.match(bodies[1], /public-file-473/);
+  assert.match(bodies[3], /private-file-474/);
+  assert.match(bodies[4], /public-file-473/);
+  assert.match(bodies[5], /private-file-474/);
+  assert.match(bodies[5], /private-reply-476/);
+  assert.doesNotMatch(bodies.join(''), /discarded-draft-475/);
+  assert.doesNotMatch(bodies[4], /private-/);
+  assert.doesNotMatch([bodies[2], bodies[3], bodies[5]].join(''), /public-file-473|public-question-477/);
+
+  files.revoke('A');
+  assert.equal(await grant(false), false);
+  assert.equal(files.enabled('A'), false);
+  // Regrant before either channel runs. A change to the tool list must not
+  // mask a failure to reset the old sessions at revocation.
+  assert.equal(await grant(true), true);
+  await send('public', 'fresh public');
+  await send('private', 'fresh private');
+  assert.equal(requests.length, 8);
+  for (const request of requests.slice(6)) {
+    assert.deepEqual(request.tools.map(t => t.function.name), ['read']);
+    assert.doesNotMatch(JSON.stringify(request), /file-47[34]|draft-475|reply-476|question-47[78]|follow-up/);
+  }
+
+  // Revoke while the provider has the read result. The old request's failure
+  // cleanup must not restore a checkpoint over the replacement history.
+  const pending = send('public', 'interrupted-479');
+  const received = await Promise.race([continuation.promise, pending.then(() => assert.fail('missing read continuation'))]);
+  assert.match(JSON.stringify(received), /public-file-473/);
+  const ended = assert.rejects(pending, /aborted|ended/i);
+  files.revoke('A');
+  assert.equal(await grant(true), true);
+  await send('public', 'replacement-480');
+  await ended;
+  await send('public', 'verify replacement');
+  assert.equal(requests.length, 12);
+  assert.doesNotMatch(JSON.stringify(requests.slice(10)), /file-473|interrupted-479|fresh public/);
+  assert.match(JSON.stringify(requests[11]), /replacement-480/);
 });
 
 test('Pi restores the read budget and uses only the current turn binding', async t => {

@@ -11,46 +11,59 @@ import { fileURLToPath } from 'node:url';
 
 const [cli, deps] = process.argv.slice(2, 4).map(arg => resolve(arg));
 const live = process.argv[4] === '--live';
-const production = live || process.argv[4] === '--participants';
+const idleOnly = process.argv[4] === '--idle-only';
+const idle = fileURLToPath(new URL('../extensions/idle-compaction.ts', import.meta.url));
+const paired = process.argv[4] === '--equivalence';
+const production = live || paired || process.argv[4] === '--participants';
+const pair = paired ? (await import('./participant-equivalence.mjs')).comparison() : undefined;
+const clock = fileURLToPath(new URL('./fixtures/participant-clock.cjs', import.meta.url));
 const [primary, side] = live ? process.argv.slice(5) : ['local/probe', 'local/first'];
 assert.ok(primary && side);
 const require = createRequire(join(deps, 'package.json'));
 const pty = require('node-pty');
 const { Terminal } = require('@xterm/headless');
-const fixture = fileURLToPath(new URL(production ? '../extensions/participants.ts' : './fixtures/participant-routing.ts', import.meta.url));
+const fixture = fileURLToPath(new URL(paired ? './fixtures/participant-pair.ts' : production ? '../extensions/participants.ts' : './fixtures/participant-routing.ts', import.meta.url));
 const root = await mkdtemp(join(tmpdir(), 'pi-participant-routing-'));
 const agent = join(root, 'agent');
 const trace = join(root, 'inputs.jsonl');
+const traceInput = process.argv[4] === '--participants';
+const inputProbe = fileURLToPath(new URL('./fixtures/participant-input-trace.ts', import.meta.url));
 const requests = [];
 const server = createServer(async (req, res) => {
   let body = '';
   for await (const chunk of req) body += chunk.toString();
   const request = JSON.parse(body);
   requests.push(request);
+  if (traceInput && request.model === 'probe' && JSON.stringify(request.messages.at(-1)).includes('fourth-native-input')) {
+    console.log(`TRACE provider ${Date.now()} port=${server.address().port}`);
+  }
+  if (pair) return pair.serve(request, res);
   const { model } = request;
   const n = requests.filter(r => r.model === model).length;
   const direct = production && model === 'first' && !request.tools?.length;
   const content = direct ? 'private-answer-712' : model === 'probe' ? `Native response received ${n}` : `Side contribution ${n}`;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
-  const list = model === 'probe' && n === 5;
-  const manage = production && model === 'probe' && n === 7;
+  const midTurn = production && model === 'probe' && request.messages.at(-1).role === 'user' && JSON.stringify(request.messages.at(-1).content).includes('mid-turn-test') && request.tools?.length > 0;
+  const list = model === 'probe' && (n === 7 || midTurn);
+  const manage = production && model === 'probe' && n === 10;
   const participant = production && model === 'first' && !direct;
   const reading = participant && request.messages.at(-1).role !== 'tool' && request.tools.some(tool => tool.function.name === 'read');
-  const call = reading ? { name: 'read', arguments: '{"path":"objective.md"}' } : participant ? { name: 'publish', arguments: JSON.stringify({ text: content }) } : manage ? { name: 'manage_participants', arguments: '{"command":"pause"}' } : { name: 'ls', arguments: '{"path":"samples"}' };
+  const call = reading ? { name: 'read', arguments: '{"path":"objective.md"}' } : participant ? { name: 'publish', arguments: JSON.stringify({ text: content }) } : manage ? { name: 'manage_participants', arguments: '{"command":"status"}' } : { name: 'ls', arguments: '{"path":"samples"}' };
   const response = list || manage || participant ? { role: 'assistant', content: participant ? null : manage ? 'Pausing.' : 'Listing the sample.', tool_calls: [{ index: 0, id: `call${n}`, type: 'function', function: call }] } : { role: 'assistant', content };
   for (const [delta, finish_reason] of [[response, null], [{}, list || manage || participant ? 'tool_calls' : 'stop']]) {
     const data = { id: 'probe', object: 'chat.completion.chunk', model, choices: [{ index: 0, delta, finish_reason }] };
-    if (finish_reason) data.usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: 40 } };
+    if (finish_reason) data.usage = { prompt_tokens: midTurn ? 65000 : 100, completion_tokens: 10, total_tokens: midTurn ? 65010 : 110, prompt_tokens_details: { cached_tokens: 40 } };
     res.write(`data: ${JSON.stringify(data)}\n\n`);
   }
   res.end('data: [DONE]\n\n');
 });
-const size = { cols: 130, rows: 40 };
+const size = { cols: 130, rows: 48 };
 const term = new Terminal({ ...size, allowProposedApi: true });
 let proc, exited = false;
-async function waitFor(label) {
+async function waitFor(label, attempts = live ? 1600 : 300) {
   let screen;
-  for (let i = 0; i < (live ? 1600 : 300) && !exited; i++) {
+  for (let i = 0; i < attempts && !exited; i++) {
+    pair?.check();
     const b = term.buffer.active;
     screen = Array.from({ length: size.rows }, (_, i) => b.getLine(b.viewportY + i)?.translateToString(true)).join('\n');
     if (typeof label === 'function' ? label(screen) : screen.includes(label)) return screen;
@@ -59,8 +72,31 @@ async function waitFor(label) {
   throw Error(`Missing ${label}; requests: ${requests.map(r => r.model)}\n${screen}`);
 }
 async function type(line, expected) {
-  proc.write(line + '\r');
+  if (line.startsWith('/participants') || (traceInput && line.endsWith('-native-input'))) {
+    // Do not send a carriage return in the same write as editor text.
+    proc.write(line);
+    await waitFor(screen => screen.split('\n').some(row => row.trim() === line));
+    if (line === 'fourth-native-input') console.log(`TRACE editor ready; submit ${Date.now()} pid=${proc.pid} session=${agent}`);
+    proc.write('\x1b[13u');
+  } else proc.write(line + (paired ? '\x1b[13u' : '\r'));
   return waitFor(expected);
+}
+async function idleMenu() {
+  await type('/idle-compaction', '→ Compact after inactivity: Off');
+  await waitFor('Minimum context use: 20%');
+  await waitFor('Inactivity (minutes): 30');
+  await type('', '→ Off · Current');
+  proc.write('\x1b[B');
+  await waitFor('→ On');
+  await type('', 'Enable idle compaction for this session?');
+  await type('', '→ Compact after inactivity: On');
+  await type('', '→ On · Current');
+  proc.write('\x1b[B');
+  await waitFor('→ Off');
+  await type('', '→ Compact after inactivity: Off');
+  proc.write('\x1b');
+  await waitFor(screen => !screen.includes('Compact after inactivity: Off'));
+  console.log(`PASS: idle compaction menu ${idleOnly ? 'without' : 'with'} participants`);
 }
 async function native() {
   if (live) await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
@@ -75,27 +111,36 @@ async function native() {
   await type('', live ? 'Connected to Main' : 'Participants · 1/10 · Connected');
   if (live) {
     const nickname = side.split(/[-/]/).at(-1);
-    const prefix = `A (${side}): `;
-    await type(`${nickname}, can you hear us?`, screen => screen.split('\n').some(line => {
-      const text = line.trim();
-      return text.startsWith(prefix) && !text.startsWith(prefix + 'allow') && text.length > prefix.length;
-    }));
+    await type(`${nickname}, can you hear us?`, 'Published by [A]');
     await type('/participants status', 'last run: published');
     console.log('PASS: automatic reply to a direct question by name', primary, side);
     return;
   }
   proc.write('first');
-  await waitFor('Filter: first');
-  await type('', 'Future deliveries');
+  await waitFor('Search: first');
+  await type('', 'Message sharing');
   await type('', 'Require approval');
-  await type('', 'Future deliveries');
+  await type('', 'Message sharing');
+  proc.write('\x1b[B'.repeat(5));
+  await waitFor('→ Message sharing');
+  await type('', '→ Operator: Included in requests');
+  await type('', '→ Delivery: Allowed by default');
+  await type('', '→ Allowed by default · Current');
+  proc.write('\x1b[B'.repeat(2));
+  await waitFor('→ Blocked');
+  await type('', 'clears public and private session memory');
   proc.write('\x1b');
-  await waitFor('Filter: first');
+  await waitFor('→ Message sharing');
   proc.write('\x1b');
-  await waitFor(screen => screen.includes('Publication A: allow') && !screen.includes('Filter: first'));
-  const screen = await type('first-native-input', 'A (local/first): Side contribution 1');
+  await waitFor('Search: first');
+  proc.write('\x1b');
+  await waitFor(screen => screen.includes('Publication A: allow') && !screen.includes('Search: first'));
+  const screen = await type('first-native-input', 'Side contribution 1');
+  // Usage entries can appear before Pi consumes the queued user text.
+  assert.match(screen, /Published by \[A\][\s\S]*Side contribution 1/);
   assert.doesNotMatch(screen, /Draft awaiting review/);
-  assert.deepEqual(requests.map(r => r.model), ['probe', 'first']);
+  await waitFor('Native response received 2');
+  assert.deepEqual(requests.map(r => r.model), ['probe', 'first', 'probe']);
   assert.deepEqual(requests[1].tools.map(t => t.function.name), ['publish', 'silent']);
   const current = request => {
     const { content } = request.messages.at(-1);
@@ -105,10 +150,10 @@ async function native() {
   assert.deepEqual(input(1), [{ author: 'O', text: 'first-native-input' }, { author: 'P', text: 'Native response received 1' }]);
   await waitFor('Main + participants · Tokens: 120 uncached in / 80 cached in / 20 out');
   await type('/participants usage', 'local/first · Tokens: 60 uncached in / 40 cached in / 10 out');
-  await type('/session', 'Cached: 80 (40.0%)');
+  await type('/session', 'Cached: 120 (40.0%)');
   await type('/dm A', 'Private → A (local/first)');
   await type('private-question-712', 'private-answer-712');
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 4);
   const dm = requests.pop();
   assert.equal(dm.model, 'first');
   assert.deepEqual(current(dm), { actor: 'A', question: 'private-question-712' });
@@ -125,13 +170,18 @@ async function native() {
   proc.write('\x1b');
   await waitFor(screen => !screen.includes('private-answer-712'));
   await type('/participants publication A deny', 'Publication A: deny');
-  await type('second-native-input', 'Native response received 2');
-  for (let i = 0; requests.length < 4 && i < 100; i++) await sleep(50);
-  assert.equal(requests.length, 4);
-  assert.match(JSON.stringify(requests[2].messages), /Side contribution 1/);
-  assert.match(JSON.stringify(requests[3].messages), /first-native-input/);
-  assert.equal(input(3).filter(m => m.author === 'A').length, 0);
-  assert.doesNotMatch(JSON.stringify(input(3)), /first-native-input|Side contribution 1/);
+  await type('second-native-input', 'Native response received 3');
+  for (let i = 0; requests.length < 5 && i < 100; i++) await sleep(50);
+  assert.equal(requests.length, 5);
+  // The terminal showed a byline. The provider must see the same message
+  // structure as the adjacent typed input, with only the submitted text changed.
+  const post = requests[2].messages.at(-1), typed = requests[3].messages.at(-1);
+  assert.equal(typed.role, 'user');
+  assert.match(JSON.stringify(typed), /second-native-input/);
+  assert.deepEqual(post, JSON.parse(JSON.stringify(typed).replace('second-native-input', 'Side contribution 1')));
+  assert.match(JSON.stringify(requests[4].messages), /first-native-input/);
+  assert.equal(input(4).filter(m => m.author === 'A').length, 0);
+  assert.doesNotMatch(JSON.stringify(input(4)), /first-native-input|Side contribution 1/);
   await sleep(300);
   const hasManagement = request => !!request.tools?.some(tool => tool.function.name === 'manage_participants');
   assert.equal(hasManagement(requests[0]), false);
@@ -139,40 +189,46 @@ async function native() {
   await type('/participants publication A allow', 'Publication A: allow');
   await type('/participants context A exclude P', 'excluded: P');
   await type('/participants delivery deny O A', 'Main delivery O -> A: deny');
-  await type('third-native-input', 'Native response received 3');
+  await type('third-native-input', 'Native response received 4');
   await sleep(350);
-  assert.equal(requests.length, 5);
-  assert.equal(hasManagement(requests[4]), true);
+  assert.equal(requests.length, 6);
+  assert.equal(hasManagement(requests[5]), true);
   await type('/participants management off', 'Main model management: off');
   await type('/participants delivery reset O A', 'Main delivery O -> A: reset');
-  const allowed = await type('fourth-native-input', 'A (local/first): Side contribution 3');
+  const allowed = await type('fourth-native-input', 'Side contribution 3')
+    .finally(async () => console.log('TRACE hooks', (await readFile(trace, 'utf8').catch(() => 'none')).trim()));
+  const events = (await readFile(trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events.map(e => e.event), ['editor:CSI-Enter', 'input', 'before_agent_start']);
+  assert.ok(events.every(e => e.pid === proc.pid));
   assert.doesNotMatch(allowed, /Side contribution 2/);
-  assert.equal(requests.length, 7);
-  assert.equal(hasManagement(requests[5]), false);
-  assert.doesNotMatch(JSON.stringify(requests[6].messages), /first-native-input/);
-  assert.ok(input(6).every(m => m.author !== 'P'));
-  assert.doesNotMatch(JSON.stringify(input(6)), /third-native-input|Side contribution 2/);
+  await waitFor('Native response received 6');
+  assert.equal(requests.length, 9);
+  assert.equal(hasManagement(requests[6]), false);
+  assert.doesNotMatch(JSON.stringify(requests[7].messages), /first-native-input/);
+  assert.ok(input(7).every(m => m.author !== 'P'));
+  assert.doesNotMatch(JSON.stringify(input(7)), /third-native-input|Side contribution 2/);
   await type('/participants context A include P', 'excluded: none');
-  const toolScreen = await type('list-samples', 'A (local/first): Side contribution 4');
+  const toolScreen = await type('list-samples', 'Side contribution 4');
   assert.match(toolScreen, /00-visible/);
   assert.doesNotMatch(toolScreen, /99-hidden/);
-  assert.match(JSON.stringify(requests[8].messages), /99-hidden/);
-  assert.doesNotMatch(JSON.stringify(requests[9].messages), /first-native-input/);
-  assert.match(JSON.stringify(requests[9].messages), /fourth-native-input/);
-  const rows = input(9);
+  await waitFor('Native response received 9');
+  assert.match(JSON.stringify(requests[10].messages), /99-hidden/);
+  assert.doesNotMatch(JSON.stringify(requests[11].messages), /first-native-input/);
+  assert.match(JSON.stringify(requests[11].messages), /fourth-native-input/);
+  const rows = input(11);
   assert.deepEqual(rows.slice(-4).map(row => row.author), ['O', 'P', 'T', 'P']);
   assert.match(rows.at(-2).text, /ls .*samples/);
   assert.match(rows.at(-2).text, /00-visible/);
   assert.doesNotMatch(JSON.stringify(rows), /99-hidden|\\u001b/);
   await type('/participants management on', 'Main model management: on. A (local/first): allow');
-  const managementScreen = await type('pause-participants', 'Native response received 8');
-  assert.ok(managementScreen.includes(`Main model [P] (${primary}): manage_participants command="pause"`), managementScreen);
-  assert.ok(managementScreen.includes('Side requests paused'));
-  assert.match(requests[11].messages.at(-1).content, /Side requests paused/);
+  await type('/participants pause A', 'Paused. Recording continues.');
+  const managementScreen = await type('participant-status', 'Native response received 11');
+  assert.ok(managementScreen.includes(`Main model [P] (${primary}): manage_participants command="status"`), managementScreen);
+  assert.match(requests[14].messages.at(-1).content, /Paused · A/);
   await type('/participants name A Luna', 'Participant A: Luna');
   await type('/participants publication A deny', 'Publication Luna [A]: deny');
   await type('/reload', 'Reloaded keybindings');
-  await type('/participants status', 'management: on. Paused. Luna [A] (local/first): deny');
+  await type('/participants status', 'management: on. Paused · Luna [A] (local/first): deny');
   await type('/participants disconnect', 'Disconnect all participants?');
   await type('', 'Side participants disconnected');
   await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
@@ -181,31 +237,79 @@ async function native() {
   await writeFile(join(root, 'objective.md'), 'sample-file-731');
   await type('/participants', 'Participants · 1/10 · Connected');
   await type('', '→ Publication: Automatic');
-  proc.write('\x1b[B'.repeat(6));
+  proc.write('\x1b[B');
+  await waitFor('→ Instructions: Inherited');
+  // The earlier management result also contains the inheritance label.
+  const inherited = 'Nova [A]: Public instructions (Inherited)';
+  await type('', inherited);
+  await type('', '4,000 characters maximum');
+  const role = 'Check the scope.\r\nFlag errors.';
+  proc.write(`\x1b[200~${role}\x1b[201~`);
+  await waitFor('Flag errors.');
+  await type('', 'Public instructions (Custom)');
+  await type('', '4,000 characters maximum');
+  await waitFor(screen => screen.includes('Check the scope.') && screen.includes('Flag errors.'));
+  proc.write('\x1b');
+  await waitFor('→ Edit');
+  proc.write('\x1b[B'.repeat(2));
+  await waitFor('→ Clear');
+  await type('', 'Public instructions (None)');
+  proc.write('\x1b[B');
+  await waitFor('→ Use session default');
+  await type('', inherited);
+  await type('', '4,000 characters maximum');
+  const longRole = Array.from({ length: 21 }, (_, i) => `Check item ${i + 1}.`).join('\n');
+  proc.write(`\x1b[200~${longRole}\x1b[201~`);
+  await waitFor(screen => screen.includes('+21 lines]') || screen.includes('Check item 21.'));
+  await type('', 'View full instructions');
+  proc.write('\x1b[B');
+  await waitFor('→ View full instructions');
+  await type('', '↑ ↓ Scroll');
+  proc.write('\x1b[B');
+  await waitFor('Check item 21.');
+  proc.write('\x1b');
+  await waitFor('→ View full instructions');
+  proc.write('\x1b[B');
+  await waitFor('→ Use session default');
+  await type('', inherited);
+  proc.write('\x1b');
+  await waitFor('→ Instructions: Inherited');
+  proc.write('\x1b[B'.repeat(5));
+  await waitFor('→ Settings');
+  await type('', '→ Conversation');
+  proc.write('\x1b[B');
   await waitFor('→ Context and caching');
   await type('', '→ Share tool results: Off');
-  await type('', '→ Off');
+  await type('', '→ Inherit default · Current');
   await waitFor('On demand');
   proc.write('\x1b');
   await waitFor('→ Share tool results: Off');
   proc.write('\x1b');
-  await waitFor('Participant settings');
+  await waitFor('→ Context and caching');
   proc.write('\x1b');
-  await waitFor('→ Publication: Automatic');
-  proc.write('\x1b[B\x1b[B');
+  await waitFor('→ Settings');
+  proc.write('\x1b[A'.repeat(2));
   await waitFor('→ File access: Off');
   await type('', '→ Off');
   proc.write('\x1b[B');
   await waitFor('→ On');
   await type('', 'to read local text files?');
-  await type('', 'File access: On');
+  await type('', '→ File access: On');
+  await type('', '→ On · Current');
+  proc.write('\x1b[B');
+  await waitFor('→ Off');
+  await type('', 'Revoke file access for Nova [A]?');
+  await waitFor('clears public and private session memory');
+  proc.write('\x1b');
+  await waitFor('→ File access: On');
   proc.write('\x1b');
   await waitFor('Participants · 1/10');
   proc.write('\x1b');
   await waitFor(screen => screen.includes('File access for Nova [A]: on') && !screen.includes('Participants · 1/10'));
   await type('/reload', 'Reloaded keybindings');
   await type('/participants status', 'Nova [A] (local/first): allow; File access: on');
-  await type('Inspect objective.md', 'Nova [A] (local/first): Side contribution 6');
+  await type('Inspect objective.md', 'Side contribution 6');
+  await waitFor('Native response received 13');
   await type('/participants', 'Participants · 1/10 · Connected');
   await type('', '→ Publication: Automatic');
   proc.write('\x1b[B'.repeat(7));
@@ -214,7 +318,7 @@ async function native() {
   await type('', screen => screen.includes('No history was compacted') && screen.includes('Public: too short') &&
     screen.includes('Private: no history') && screen.includes('Wait for more messages') && screen.includes('→ Back'));
   await type('', '→ Compact now');
-  for (const label of ['Participant settings', '→ Publication: Automatic', 'Participants · 1/10']) {
+  for (const label of ['→ Compaction', 'Participants · 1/10']) {
     proc.write('\x1b');
     await waitFor(label);
   }
@@ -222,37 +326,68 @@ async function native() {
   await waitFor(screen => !screen.includes('Participants · 1/10'));
   await waitFor('[A] local/first · Tokens: 120 uncached in / 80 cached in / 20 out');
   const usage = await type('/participants usage', '[A] local/first (previous) · Tokens: 240 uncached in / 160 cached in / 40 out');
-  assert.match(usage, /Main \+ participants · Tokens: 900 uncached in \/ 600 cached in \/ 150 out/);
-  assert.doesNotMatch(JSON.stringify(input(13)), /first-native-input|00-visible|Side contribution/);
-  assert.deepEqual(requests[13].tools.map(t => t.function.name), ['publish', 'silent', 'read']);
-  assert.equal(requests[14].messages.at(-1).role, 'tool');
-  assert.match(JSON.stringify(requests[14].messages.at(-1)), /sample-file-731/);
-  await type('Probe, stay silent. Nova, answer directly', 'Nova [A] (local/first): Side contribution 8');
-  assert.deepEqual(requests.slice(15).map(r => r.model), ['first', 'first']);
-  assert.match(JSON.stringify(requests[15].messages), /Nova, answer directly/);
-  assert.match(JSON.stringify(requests[15].messages), /sample-file-731/);
-  assert.deepEqual(requests[15].tools, requests[13].tools);
-  await type('/participants settings A', 'Participant settings');
-  await type('', 'Start Main after publication: Off [Inherited]');
-  await type('', 'Inherit default');
-  proc.write('\x1b[B');
-  await waitFor('→ On');
-  await type('', 'paid Main turn');
-  await type('', 'Updated A settings.');
-  await type('trigger-follow-up', 'Native response received 11');
+  assert.match(usage, /Main \+ participants · Tokens: 1,140 uncached in \/ 760 cached in \/ 190 out/);
+  assert.doesNotMatch(JSON.stringify(input(16)), /first-native-input|00-visible|Side contribution/);
+  assert.deepEqual(requests[16].tools.map(t => t.function.name), ['publish', 'silent', 'read']);
+  assert.equal(requests[17].messages.at(-1).role, 'tool');
+  assert.match(JSON.stringify(requests[17].messages.at(-1)), /sample-file-731/);
+  await type('Probe, stay silent. Nova, answer directly', 'Side contribution 8');
+  await waitFor('Native response received 14');
+  assert.deepEqual(requests.slice(19).map(r => r.model), ['first', 'first', 'probe']);
+  assert.match(JSON.stringify(requests[19].messages), /Nova, answer directly/);
+  assert.match(JSON.stringify(requests[19].messages), /sample-file-731/);
+  assert.deepEqual(requests[19].tools, requests[16].tools);
+  await type('/participants auto-reply A on', 'paid Main turn');
+  await type('', 'Main auto-reply to Nova [A]');
+  await type('trigger-follow-up', 'Native response received 16');
   await sleep(350);
-  assert.deepEqual(requests.slice(17).map(r => r.model), ['probe', 'first', 'first', 'probe']);
-  assert.match(JSON.stringify(requests[20].messages), /Side contribution 10/);
+  assert.deepEqual(requests.slice(22).map(r => r.model), ['probe', 'first', 'first', 'probe']);
+  assert.match(JSON.stringify(requests[25].messages), /Side contribution 10/);
+  // Published posts must not consume or replace a repeat iteration.
+  await type('/repeat 2 repeat-probe-712', 'Repeat stopped: completed');
+  const repeated = await waitFor('Native response received 20');
+  assert.match(repeated, /Published by \[A\] Nova[\s\S]*Side contribution 12[\s\S]*Published by \[A\] Nova[\s\S]*Side contribution 14/);
+  assert.doesNotMatch(JSON.stringify(requests.slice(26)), /Published by \[A\]/);
+  assert.deepEqual(requests.slice(26).map(r => r.model), ['probe', 'first', 'first', 'probe', 'probe', 'first', 'first', 'probe']);
+  assert.match(JSON.stringify(requests[30].messages), /Side contribution 12/);
+  for (const i of [27, 31]) {
+    const input = JSON.stringify(requests[i].messages.at(-1));
+    assert.match(input, /repeat-probe-712/);
+    assert.doesNotMatch(input, /Iteration [12] of 2|Complete one substantive agent turn/);
+  }
+  console.log('PASS: native submissions and repeat iterations are separate');
+  await type('/participants session-settings', '→ Conversation');
+  await type('', '→ Auto-reply limit per exchange: 1');
+  await type('', 'Current: 1');
+  proc.write('\x1b[B');
+  await waitFor('→ Edit');
+  await type('', 'Auto-reply limit per exchange (1–99)');
+  await type('3', 'Updated session settings.');
+  await type('three-rounds', 'Native response received 24');
+  await waitFor('Round 3 complete · Exchange complete · Auto-reply limit reached');
+  await sleep(400);
+  // Each native message has the same role and the same granted file tools.
+  assert.deepEqual(requests.slice(34).map(r => r.model), ['probe', 'first', 'first', 'probe', 'first', 'first', 'probe', 'first', 'first', 'probe']);
+  for (const [index, n, post] of [[38, 22, 16], [41, 23, 18]]) {
+    assert.deepEqual(input(index), [{ author: 'A', text: `Side contribution ${post}` }, { author: 'P', text: `Native response received ${n}` }]);
+    assert.deepEqual(current(requests[index]).newOperatorIndexes, []);
+    assert.deepEqual(requests[index].tools, requests[35].tools);
+  }
+  assert.match(JSON.stringify(requests[34].messages), /Side contribution 14/);
+  assert.match(JSON.stringify(requests[34].messages.at(-1)), /three-rounds/);
+  console.log('PASS: one operator prompt starts three automatic replies, then stops');
   await type('/participants disconnect', 'Disconnect all participants?');
   await type('', 'Side participants disconnected');
   await type('/participants management on', 'management: on. Disconnected');
-  await type('control-input', 'Native response received 12');
+  await type('control-input', 'Native response received 25');
   await sleep(250);
-  assert.equal(requests.length, 22);
-  assert.equal(hasManagement(requests[21]), true);
-  assert.doesNotMatch(JSON.stringify(requests[21]), /sample-file-731/);
-  assert.match(JSON.stringify(requests[7].messages), /Side contribution 3/);
-  assert.doesNotMatch(JSON.stringify(requests[7].messages), /Side contribution 2|\/participants publication/);
+  assert.equal(requests.length, 45);
+  assert.equal(hasManagement(requests[44]), true);
+  assert.match(JSON.stringify(requests[44].messages), /Side contribution 20/);
+  assert.match(JSON.stringify(requests[44].messages.at(-1)), /control-input/);
+  assert.doesNotMatch(JSON.stringify(requests[44]), /sample-file-731/);
+  assert.match(JSON.stringify(requests[9].messages), /Side contribution 3/);
+  assert.doesNotMatch(JSON.stringify(requests[9].messages), /Side contribution 2|\/participants publication/);
   assert.doesNotMatch(JSON.stringify(requests), /private-(question|answer|followup)-712/);
   const files = await readdir(agent, { recursive: true, withFileTypes: true });
   assert.ok(files.some(f => f.name.endsWith('.jsonl')));
@@ -296,18 +431,135 @@ try {
     await writeFile(join(root, 'samples', '99-hidden'), '');
   }
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const local = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local', models: [{ id: 'probe' }, { id: 'first' }] };
+  const local = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local', models: [{ id: 'probe', contextWindow: 128000 }, { id: 'first' }, ...(paired ? [{ id: 'second' }] : [])] };
   await writeFile(join(agent, 'models.json'), JSON.stringify({ providers: { local } }));
-  await writeFile(join(agent, 'settings.json'), JSON.stringify({ radiusIntroShown: true, quietStartup: true }));
+  await writeFile(join(agent, 'settings.json'), JSON.stringify({ radiusIntroShown: true, quietStartup: true, ...(paired && { compaction: { keepRecentTokens: 1 } }) }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(systemroot|windir|comspec|path|pathext|temp|tmp|userprofile|appdata|localappdata)$/i.test(k)));
-  proc = pty.spawn(process.execPath, [cli, ...(production && !live ? ['--session-dir', join(agent, 'sessions'), '--tools', 'ls,read,manage_participants'] : ['--no-session', '--no-tools']), '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files', '--model', primary, '-e', fixture], {
+  const launch = (...extra) => pty.spawn(process.execPath, [...(paired ? ['--require', clock] : []), cli, ...extra, ...(production && !live ? ['--session-dir', join(agent, 'sessions'), '--tools', 'ls,read,manage_participants'] : ['--no-session', '--no-tools']), '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files', '--model', primary, '-e', idleOnly ? idle : fixture, ...(traceInput ? ['-e', inputProbe] : []), ...(production && !live ? ['-e', idle, '-e', fileURLToPath(new URL('../extensions/scheduler.ts', import.meta.url)), '-e', fileURLToPath(new URL('../extensions/auto-compact.ts', import.meta.url)), '-e', fileURLToPath(new URL('../extensions/repeat-turns.ts', import.meta.url))] : [])], {
     ...size, cwd: root, env: { ...env, ...(live ? {} : { PI_CODING_AGENT_DIR: agent }), PARTICIPANT_PROBE_TRACE: trace, CI: '1', TERM: 'xterm-256color' },
   });
-  proc.onExit(() => { exited = true; });
-  proc.onData(data => term.write(data));
+  function start(...extra) {
+    exited = false;
+    proc = launch(...extra);
+    proc.onExit(() => { exited = true; });
+    proc.onData(data => term.write(data));
+  }
+  start();
   term.onData(data => { if (!exited) proc.write(data); });
   await waitFor(primary.split('/').at(-1));
-  if (production) await native(); else await routingProbe();
+  if (paired) {
+    await pair.run({ agent, root, type, waitFor, requests, send: s => proc.write(s.replace(/\r$/, '\x1b[13u')),
+      start,
+      async stop() {
+        proc.kill();
+        for (let i = 0; i < 100 && !exited; i++) await sleep(50);
+        assert.ok(exited);
+        term.reset();
+      },
+    });
+  } else if (production && !live) {
+    await type('/scheduler', '→ Add scheduled prompt');
+    await type('', 'Schedule name');
+    await type('Daily check', 'Prompt for Main');
+    await type('Check the files', '→ Once');
+    proc.write('\x1b[B');
+    await type('', 'Minutes (1–525600)');
+    await type('60', '→ Set number of runs');
+    await type('', 'Number of runs (1–10000)');
+    await type('2', 'Enable this schedule?');
+    await type('', '1. Daily check · Next');
+    proc.write('\x1b[B');
+    await type('', '→ View prompt');
+    proc.write('\x1b[B');
+    await type('', '1. Daily check · Paused');
+    proc.write('\x1b');
+    await waitFor(screen => !screen.includes('→ Add scheduled prompt'));
+    await type('/auto-compact', '→ This session: Inherit (35%)');
+    await waitFor('Effective threshold: 35% (Built-in)');
+    await type('', '→ Set percentage');
+    await type('', 'Enter an integer from 1 to 100');
+    await type('45', '→ This session: 45%');
+    await waitFor('Effective threshold: 45% (This session)');
+    proc.write('\x1b');
+    await waitFor(screen => !screen.includes('→ This session: 45%'));
+    console.log('PASS: automatic compaction menu');
+  }
+  if (!paired && (idleOnly || (production && !live))) await idleMenu();
+  if (!paired && production) await native(); else if (!paired && !idleOnly) await routingProbe();
+  if (!paired && production && !live) {
+    await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
+    await type('', 'Name for A (');
+    await type('RestartProbe', 'RestartProbe [A]');
+    const folder = join(agent, 'sessions');
+    const sessions = (await readdir(folder)).filter(name => name.endsWith('.jsonl'));
+    assert.equal(sessions.length, 1);
+    proc.kill();
+    for (let i = 0; i < 100 && !exited; i++) await sleep(50);
+    assert.ok(exited);
+    term.reset();
+    const before = requests.length;
+    start('--session', join(folder, sessions[0]));
+    await waitFor(primary.split('/').at(-1));
+    await type('/scheduler', '1. Daily check · Paused');
+    proc.write('\x1b');
+    await waitFor(screen => !screen.includes('→ Add scheduled prompt'));
+    console.log('PASS: scheduler creates a prompt and preserves pause across restart');
+    await type('/participants', 'Participants · 1/10 · Connected');
+    await waitFor('RestartProbe [A]');
+    await waitFor('Configuration: Saved');
+    await waitFor('Publishing');
+    proc.write('\x1b[B'.repeat(5));
+    await waitFor('> Permissions');
+    await type('', 'RestartProbe [A] · Files: Off');
+    proc.write('\x1b[C');
+    await waitFor('RestartProbe [A] · Tool results: Off');
+    proc.write('\x1b');
+    await waitFor('> Permissions');
+    assert.equal(requests.length, before);
+    proc.write('\x1b');
+    await waitFor(screen => !screen.includes('Participants · 1/10 · Connected'));
+    await type('after restart', 'Side contribution ' + (requests.filter(r => r.model === 'first').length + 1));
+    await waitFor(`Native response received ${requests.slice(0, before).filter(r => r.model === 'probe').length + 2}`);
+    assert.deepEqual(requests.slice(before).map(r => r.model), ['probe', 'first', 'probe']);
+    console.log('PASS: process restart restores active participants without replay');
+    await type('/participants disconnect', 'Disconnect all participants?');
+    await type('', 'Side participants disconnected');
+    await type('/auto-compact', '→ This session: 45%');
+    await waitFor('Mid-turn compaction: Off (Built-in)');
+    await type('', '→ Set percentage');
+    proc.write('\x1b[B'.repeat(3));
+    await waitFor('→ Mid-turn compaction: Inherit (Off)');
+    await type('', '→ On');
+    await type('', 'Mid-turn compaction: On (This session)');
+    proc.write('\x1b');
+    await waitFor(screen => !screen.includes('→ This session: 45%'));
+    const startIndex = requests.length;
+    const modelIndex = requests.filter(r => r.model === 'probe').length;
+    await type('mid-turn-test', `Native response received ${modelIndex + 3}`);
+    assert.equal(requests.length, startIndex + 3);
+    assert.match(JSON.stringify(requests[startIndex + 1].messages), /task is still in progress/);
+    const continuation = requests[startIndex + 2].messages;
+    assert.match(JSON.stringify(continuation), new RegExp(`Native response received ${modelIndex + 2}`));
+    assert.equal(continuation.at(-1).role, 'tool');
+    console.log('PASS: mid-turn compaction retains the tool result and continues Main');
+    if (process.argv.includes('--scheduler')) {
+      await type('/scheduler', '→ Add scheduled prompt');
+      await type('', 'Schedule name');
+      await type('Timed check', 'Prompt for Main');
+      await type('Scheduled terminal probe', '→ Once');
+      proc.write('\x1b[B');
+      await type('', 'Minutes (1–525600)');
+      await type('1', '→ Set number of runs');
+      await type('', 'Number of runs (1–10000)');
+      await type('1', 'Enable this schedule?');
+      await type('', '2. Timed check · Next');
+      proc.write('\x1b');
+      await waitFor(`Native response received ${modelIndex + 4}`, 1500);
+      assert.match(JSON.stringify(requests.at(-1).messages.at(-1)), /Scheduled terminal probe/);
+      await type('/scheduler', '2. Timed check · Complete');
+      console.log('PASS: scheduler sends a timed prompt to Main and stops at its limit');
+    }
+  }
 } finally {
   if (proc && !exited) {
     proc.kill();

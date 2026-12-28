@@ -15,6 +15,7 @@ const builtinCommands = new Set("settings model tree thinking scoped-models expo
 const recallEntry = "narada:repeat-recall-v1";
 
 export function trackSubmissions(editor: Editor, record: (name: string) => void, isFollowUp: (key: string) => boolean = () => false, remember: (text: string) => void = () => {}, isResume?: (key: string) => boolean) {
+	const previous = Object.getOwnPropertyDescriptor(editor, "onSubmit");
 	let submit = editor.onSubmit;
 	let submitting: { text: string; recall: ReturnType<typeof classifyRecall>; recorded: boolean } | undefined;
 	const scope = (text: string) => ({ text, recall: classifyRecall({ source: "editor", text }), recorded: false });
@@ -53,7 +54,12 @@ export function trackSubmissions(editor: Editor, record: (name: string) => void,
 	Object.defineProperty(editor, "onSubmit", {
 		configurable: true,
 		get: () => submit && wrapped,
-		set: (handler: Editor["onSubmit"]) => { submit = handler; },
+		set: (handler: Editor["onSubmit"]) => {
+			// Let earlier editor factories install their own submission handlers.
+			// Keep recall tracking outside them so it also sees queued input.
+			previous?.set?.call(editor, handler);
+			submit = previous?.get && previous.set ? previous.get.call(editor) : handler;
+		},
 	});
 	const handleInput = editor.handleInput;
 	if (handleInput) {

@@ -1,5 +1,17 @@
 import { buildSessionContext, DEFAULT_COMPACTION_SETTINGS, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// Identity follows the actual dispatch across Pi's async preflight. No tag
+// goes into the prompt, history, or provider body.
+export type RepeatDispatch = {
+	message: string;
+	prompt?: string;
+	current(): boolean;
+	owns(): boolean;
+	settle?: (aborted: boolean) => Promise<void>;
+};
+
 // Pi displays compaction errors before it calls onError. Skip the request if
 // keeping the recent messages would leave no earlier message to summarize.
 function nothingToCompact(pi: ExtensionAPI, ctx: ExtensionContext): boolean {
@@ -407,10 +419,17 @@ export default function (pi: ExtensionAPI) {
 	let lastAssistantStopReason = "";
 	let dispatching = false;
 	let awaitingAgentStart = false;
+	let shareRepeat = false;
+	const ownership = new AsyncLocalStorage<RepeatDispatch>();
+	let participantDispatch: RepeatDispatch | undefined;
+	let interveningRun = false;
 	let iterationStarted = false;
 	let iterationProducedAssistant = false;
 	let runtimeGeneration = 0;
 	let disposed = false;
+	pi.events?.on?.('narada:scheduler-check', hold => {
+		if (!disposed && state.active && typeof hold === 'function') hold();
+	});
 	let inboxPollController: AbortController | undefined;
 	let notifyOnAgentEnd = false;
 	const recentPrompts: string[] = [];
@@ -436,7 +455,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.setStatus('queued-compact', 'Compaction queued');
 			return { action: 'handled' };
 		}
-		if ((event.source === "interactive" || event.source === "rpc") && event.text.trim() && !event.text.trimStart().startsWith("/") && !event.images?.length) {
+		if (event.text.trim() && !event.text.trimStart().startsWith("/") && !event.images?.length) {
 			recentPrompts.push(event.text);
 			if (recentPrompts.length > MAX_ITERATIONS) recentPrompts.shift();
 		}
@@ -489,6 +508,7 @@ export default function (pi: ExtensionAPI) {
 
 	function supersedeActiveRun(ctx: ExtensionContext): number {
 		resetCompaction();
+		shareRepeat = false;
 		cycle = undefined;
 		cycleWaitingForThreshold = false;
 		inboxPollController?.abort();
@@ -616,7 +636,15 @@ export default function (pi: ExtensionAPI) {
 		lastAssistantRequestedStop = false;
 		lastAssistantStopReason = "";
 		try {
-			pi.sendUserMessage(cycle?.[(iteration - 1) % cycle.length] ?? message);
+			const dispatch: RepeatDispatch = {
+				message: cycle?.[(iteration - 1) % cycle.length] ?? message,
+				prompt: shareRepeat ? state.prompt : undefined,
+				current: () => participantDispatch === dispatch && awaitingAgentStart && !isStale(),
+				owns: () => ownership.getStore() === dispatch,
+			};
+			participantDispatch = dispatch;
+			pi.events?.emit('narada:repeat-dispatch', dispatch);
+			ownership.run(dispatch, () => pi.sendUserMessage(dispatch.message));
 			if (isStale() || !state.active) return;
 			state.nextIteration = iteration + 1;
 			if (state.mode === "traverse") {
@@ -638,11 +666,21 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	let stopListening: (() => void) | undefined;
 	pi.on("session_start", async (_event, ctx) => {
+		stopListening?.();
+		stopListening = pi.events?.on?.('narada:participant-interrupt', () => {
+			if (!state.active || !shareRepeat) return;
+			state.stopRequested = true;
+			persist();
+			if (ctx.isIdle()) finish(ctx, 'cancelled');
+		});
 		inboxPollController?.abort();
 		inboxPollController = undefined;
 		runtimeGeneration += 1;
 		disposed = false;
+		participantDispatch = undefined;
+		shareRepeat = false;
 		queuedCompact = undefined;
 		ctx.ui.setStatus('queued-compact', undefined);
 		resetCompaction();
@@ -673,7 +711,10 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		stopListening?.();
+		stopListening = undefined;
 		disposed = true;
+		participantDispatch = undefined;
 		resetCompaction();
 		runtimeGeneration += 1;
 		inboxPollController?.abort();
@@ -688,8 +729,14 @@ export default function (pi: ExtensionAPI) {
 		// Canonical traversal state is graph-resident; the next turn rereads the Site frontier.
 	});
 
+	// Pi drains submissions made during settlement before it starts the next
+	// iteration. An intervening user turn must not consume that iteration.
+	pi.on('before_agent_start', event => {
+		interveningRun = awaitingAgentStart && !!participantDispatch &&
+			(event.messageType !== 'user' || !participantDispatch.owns());
+	});
 	pi.on("agent_start", async () => {
-		if (disposed || !state.active || !awaitingAgentStart) return;
+		if (interveningRun || disposed || !state.active || !awaitingAgentStart) return;
 		awaitingAgentStart = false;
 		iterationStarted = true;
 		iterationProducedAssistant = false;
@@ -759,6 +806,19 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("agent_settled", async (event, ctx) => {
+		if (interveningRun) { interveningRun = false; return; }
+		// Wait before compaction, stop handling or dispatch, regardless of hook order.
+		const dispatch = participantDispatch;
+		participantDispatch = undefined;
+		if (dispatch?.settle) {
+			const runtime = runtimeGeneration, generation = state.generation;
+			try {
+				await dispatch.settle('aborted' in event && event.aborted === true);
+			} catch (error) {
+				ctx.ui.notify(`Could not deliver this iteration to participants: ${String(error)}`, 'warning');
+			}
+			if (disposed || runtime !== runtimeGeneration || generation !== state.generation) return;
+		}
 		if (!disposed && queuedCompact !== undefined && ctx.isIdle()) {
 			const customInstructions = queuedCompact || undefined;
 			queuedCompact = undefined;
@@ -787,10 +847,20 @@ export default function (pi: ExtensionAPI) {
 		return settleRepeat(event, ctx, false);
 	});
 
+	async function afterSettlement(ctx: ExtensionContext): Promise<void> {
+		// Pi defers prompts issued inside agent_settled and loses the async
+		// dispatch context. A busy session will call us at its next settlement.
+		if (ctx.mode !== 'tui') return dispatchNext(ctx);
+		const runtime = runtimeGeneration, generation = state.generation;
+		setImmediate(() => {
+			if (!disposed && runtime === runtimeGeneration && generation === state.generation && ctx.isIdle()) void dispatchNext(ctx);
+		});
+	}
+
 	async function settleRepeat(event: object, ctx: ExtensionContext, compactHandled: boolean) {
 		if (disposed || !state.active || compacting) return;
 		if (!iterationStarted) {
-			if (!holdCycle(event, ctx)) await dispatchNext(ctx);
+			if (!holdCycle(event, ctx)) await afterSettlement(ctx);
 			return;
 		}
 		iterationStarted = false;
@@ -814,7 +884,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		compactDue = !compactHandled && compactEvery > 0 && state.nextIteration <= state.total && (state.nextIteration - 1) % compactEvery === 0;
-		if (!holdCycle(event, ctx)) await dispatchNext(ctx);
+		if (!holdCycle(event, ctx)) await afterSettlement(ctx);
 	}
 
 	async function startRepeat(args: string, ctx: ExtensionContext, notifyOnFinish: boolean, commandName: string): Promise<void> {
@@ -838,6 +908,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		const generation = supersedeActiveRun(ctx);
 		compactEvery = invocation.compactEvery ?? 0;
+		shareRepeat = commandName === 'repeat';
 		state = { ...emptyState(), active: true, mode: "repeat", prompt, total, notifyOnFinish: notifyOnFinish || !!invocation.notifyOnFinish, generation };
 		persist();
 		updateStatus(ctx);

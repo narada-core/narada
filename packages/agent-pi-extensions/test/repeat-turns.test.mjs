@@ -41,6 +41,7 @@ async function completeIteration(harness, text) {
     message: { role: 'assistant', content: [{ type: 'text', text }] },
   }, harness.context);
   await harness.handlers.get('agent_settled')({}, harness.context);
+  await new Promise(resolve => setImmediate(resolve));
 }
 
 test('repeat invocation accepts explicit count plus prompt or one text argument with exactly one integer', () => {
@@ -180,6 +181,7 @@ test('Ctrl+Q queues only the compact command and shares a scheduled repeat compa
   assert.equal(calls[0].customInstructions, undefined);
   assert.equal(h.sent.length, 1);
   calls[0].onComplete({});
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.sent.length, 2);
   await completeIteration(h, 'working');
   assert.equal(calls.length, 1);
@@ -227,6 +229,27 @@ test('compaction failure stops the queue and stale callbacks cannot restart a ru
   }
 });
 
+test('participant delivery failures do not stop repeat or enable sharing on later commands', async () => {
+  const events = new EventEmitter(), h = createHarness(events), shared = [];
+  events.on('narada:repeat-dispatch', dispatch => {
+    if (dispatch.prompt === undefined) return;
+    shared.push(dispatch.prompt);
+    dispatch.settle = async () => { throw Error('delivery failed'); };
+  });
+  await h.commands.get('repeat').handler('2 check', h.context);
+  await completeIteration(h, 'working');
+  await completeIteration(h, 'done');
+  assert.equal(h.sent.length, 2);
+  assert.ok(h.notifications.some(n => n.message.includes('delivery failed')));
+  await h.commands.get('repeat-then-notify').handler('1 notify', h.context);
+  await completeIteration(h, 'done');
+  await h.handlers.get('input')({ source: 'interactive', text: 'previous' }, h.context);
+  await h.commands.get('repeat-cycle').handler('1 1', h.context);
+  await completeIteration(h, 'done');
+  assert.equal(h.sent.length, 4);
+  assert.deepEqual(shared, ['check', 'check']);
+});
+
 test('cycle counts each replayed prompt, not groups of prompts', async () => {
   const h = createHarness();
   for (const text of ['first', 'second']) await h.handlers.get('input')({ source: 'interactive', text }, h.context);
@@ -251,7 +274,7 @@ test('repeat-cycle snapshots eligible inputs and replays them in order', async (
   await h.commands.get('repeat-cycle').handler('2 2', h.context);
   await input('later');
   for (let i = 0; i < 4; i++) await completeIteration(h, 'done');
-  assert.deepEqual(h.sent, ['first', 'second', 'first', 'second']);
+  assert.deepEqual(h.sent, ['second', 'injected', 'second', 'injected']);
 });
 
 test('a due threshold runs between cycle iterations in either handler order', async t => {
@@ -280,6 +303,7 @@ test('a due threshold runs between cycle iterations in either handler order', as
     assert.deepEqual(h.sent, ['cycle prompt', 'report']);
     handlers.get('agent_end')({ messages: [{ ...followUp, role: 'custom' }, { role: 'assistant', stopReason: 'stop' }] });
     await h.handlers.get('agent_settled')({}, h.context);
+    await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(h.sent, ['cycle prompt', 'report', 'cycle prompt']);
   }
 });
@@ -384,6 +408,7 @@ test('repeat-then-notify emits once after the complete repeat sequence', async (
     assert.equal(harness.sent.length, 0);
     harness.context.isIdle = () => true;
     await harness.handlers.get('agent_settled')({}, harness.context);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(harness.sent.length, 1);
 
     await completeIteration(harness, 'first result');

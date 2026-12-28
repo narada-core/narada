@@ -1,0 +1,133 @@
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -310,6 +310,8 @@
+ 
+ 	/** Get the currently configured custom editor factory, or undefined when using the default editor. */
+ 	getEditorComponent(): EditorFactory | undefined;
++	/** Terminal hook for sendUserMessage during manual compaction. */
++	queueCompactionLiteral?(text: string, mode: "steer" | "followUp", current: () => boolean): void;
+ 
+ 	/** Get the current theme for styling. */
+ 	readonly theme: Theme;
+@@ -1824,10 +1826,8 @@
+ 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
+ 	 * Set expandPromptTemplates to dispatch extension commands and expand skill commands and prompt templates.
+ 	 */
+-	sendUserMessage(
+-		content: string | (TextContent | ImageContent)[],
+-		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
+-	): void;
++	/** Pass compactionCurrent to queue literal text while the terminal compacts. */
++	sendUserMessage: SendUserMessageHandler;
+ 
+ 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
+ 	appendEntry<T = unknown>(customType: string, data?: T): void;
+@@ -2168,7 +2168,7 @@
+ 
+ export type SendUserMessageHandler = (
+ 	content: string | (TextContent | ImageContent)[],
+-	options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
++	options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; compactionCurrent?: () => boolean },
+ ) => void;
+ 
+ export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -2651,8 +2651,14 @@
+ 	 */
+ 	async sendUserMessage(
+ 		content: string | (TextContent | ImageContent)[],
+-		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
++		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; compactionCurrent?: () => boolean },
+ 	): Promise<void> {
++		// Reserve the queue position before any asynchronous input processing.
++		if (this._compactionAbortController && this._extensionUIContext?.queueCompactionLiteral &&
++			typeof content === "string" && !options?.expandPromptTemplates && options?.compactionCurrent) {
++			this._extensionUIContext.queueCompactionLiteral(content, options.deliverAs ?? "steer", options.compactionCurrent);
++			return;
++		}
+ 		// Normalize content to text string + optional images
+ 		let text: string;
+ 		let images: ImageContent[] | undefined;
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -288,6 +288,8 @@
+ type ExtensionDialogComponent = Component & { dispose?(): void };
+ 
+ type CompactionQueuedMessage = {
++	/** Extension text never enters the command parser or the editable history. */
++	literalCurrent?: () => boolean;
+ 	text: string;
+ 	mode: "steer" | "followUp";
+ };
+@@ -2928,6 +2930,11 @@
+ 			},
+ 			setEditorComponent: (factory) => this.setCustomEditorComponent(factory),
+ 			getEditorComponent: () => this.editorComponentFactory,
++			queueCompactionLiteral: (text, mode, current) => {
++				this.compactionQueuedMessages.push({ text, mode, literalCurrent: current });
++				this.updatePendingMessagesDisplay();
++				this.ui.requestRender();
++			},
+ 			get theme() {
+ 				return theme;
+ 			},
+@@ -5072,13 +5079,15 @@
+ 	 */
+ 	private clearAllQueues(): { steering: string[]; followUp: string[] } {
+ 		const { steering, followUp } = this.session.clearQueue();
++		// Dequeue restores only editor submissions. A literal publication is
++		// owned by the submitting extension, not the operator's editor.
+ 		const compactionSteering = this.compactionQueuedMessages
+-			.filter((msg) => msg.mode === "steer")
++			.filter((msg) => !msg.literalCurrent && msg.mode === "steer")
+ 			.map((msg) => msg.text);
+ 		const compactionFollowUp = this.compactionQueuedMessages
+-			.filter((msg) => msg.mode === "followUp")
++			.filter((msg) => !msg.literalCurrent && msg.mode === "followUp")
+ 			.map((msg) => msg.text);
+-		this.compactionQueuedMessages = [];
++		this.compactionQueuedMessages = this.compactionQueuedMessages.filter((msg) => msg.literalCurrent);
+ 		return {
+ 			steering: [...steering, ...compactionSteering],
+ 			followUp: [...followUp, ...compactionFollowUp],
+@@ -5156,6 +5165,39 @@
+ 		this.compactionQueuedMessages = [];
+ 		this.updatePendingMessagesDisplay();
+ 
++		if (queuedMessages.some((message) => message.literalCurrent)) {
++			const session = this.session;
++			let queuedFollowUp = false;
++			for (const message of queuedMessages) {
++				// The agent polls steering first. Do not let a new steer pass a queued follow-up.
++				if (queuedFollowUp && message.mode === "steer") {
++					await session.waitForIdle();
++					queuedFollowUp = false;
++				}
++				if (session !== this.session) return;
++				try {
++					if (message.literalCurrent && !message.literalCurrent()) continue;
++					// Wait for acceptance, not the model response. Subsequent steering
++					// still belongs to this run, including when input hooks are async.
++					const accepted = Promise.withResolvers<void>();
++					const run = session.prompt(message.text, {
++						streamingBehavior: message.mode,
++						preflightResult: (result) => {
++							if (result === "queued" && message.mode === "followUp") queuedFollowUp = true;
++							accepted.resolve();
++						},
++						...(message.literalCurrent ? { source: "extension" as const, expandPromptTemplates: false } : {}),
++					});
++					const handled = run.catch((error) => this.showError(error instanceof Error ? error.message : String(error)));
++					await Promise.race([accepted.promise, handled]);
++				} catch (error) {
++					// Never requeue a prefix already accepted by the session.
++					this.showError(error instanceof Error ? error.message : String(error));
++				}
++			}
++			return;
++		}
++
+ 		const restoreQueue = (error: unknown) => {
+ 			this.session.clearQueue();
+ 			this.compactionQueuedMessages = queuedMessages;

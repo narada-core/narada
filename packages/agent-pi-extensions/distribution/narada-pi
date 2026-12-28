@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Run with Bash (Git Bash on Windows). Do not change the user's Pi installation.
+set -euo pipefail
+home=${NARADA_PI_HOME:-"$HOME/.narada-pi"}
+mkdir -p "$home/releases"
+home=$(cd "$home" && pwd)
+select_release() {
+  local name=$1
+  [[ $name =~ ^1\.11\.0-narada\.2-[a-zA-Z0-9]+$ && -f "$home/releases/$name/verified" ]] || {
+    echo "No verified release: $name" >&2; exit 1;
+  }
+  printf '%s\n' "$name" > "$home/current.$$"
+  mv -f "$home/current.$$" "$home/current"
+  echo "Selected $name"
+}
+case ${1:-} in
+  install)
+    src=$(cd "$(dirname "$0")/.." && pwd)
+    [[ -f "$src/distribution/build.mjs" ]] || { echo 'Run install from the extracted package.' >&2; exit 1; }
+    for tool in node npm curl sha256sum tar patch; do command -v "$tool" >/dev/null || { echo "Missing: $tool" >&2; exit 1; }; done
+    node -e 'const [major,minor]=process.versions.node.split(".").map(Number); if (major<22 || major===22 && minor<19) throw Error("Use Node.js 22.19 or later")'
+    release=$(mktemp -d "$home/releases/1.11.0-narada.2-XXXXXXXX")
+    trap 'if [[ ! -f "$release/verified" ]]; then rm -rf "$release"; fi' EXIT
+    cd "$release"
+    mkdir source bundle
+    cp -R "$src"/{package.json,extensions,communication} bundle/
+    if [[ -n ${PI_SOURCE_ARCHIVE:-} ]]; then
+      cp "$PI_SOURCE_ARCHIVE" pi.tar.gz
+    else
+      curl -fsSL --retry 2 https://codeload.github.com/earendil-works/pi/tar.gz/refs/tags/v1.11.0 -o pi.tar.gz
+    fi
+    echo '07f66fd63c6beeb0a47fcec056b04a7bc925784fd7dbb1e816703f24795246fb  pi.tar.gz' | sha256sum -c -
+    tar -xzf pi.tar.gz -C source --strip-components=1 pi-1.11.0/packages/{agent/src/agent.ts,coding-agent/src/core/agent-session.ts,coding-agent/src/core/extensions/{runner,types}.ts,coding-agent/src/modes/interactive/interactive-mode.ts}
+    for change in manual-compaction submission-receipts submission-withdrawal; do
+      tr -d '\r' < "$src/patches/pi-$change.patch" | patch --batch --fuzz=0 -p1 -d source
+    done
+    cp "$src/distribution/runtime-lock.json" package-lock.json
+    node -e 'const lock=require("./package-lock.json"); require("node:fs").writeFileSync("package.json", JSON.stringify({name:lock.name,private:true,type:"module",...lock.packages[""]}))'
+    npm ci --ignore-scripts --no-audit --no-fund
+    export PI_CODING_AGENT_DIR="$release/check-profile"
+    node "$src/distribution/build.mjs"
+    dist=node_modules/@earendil-works/pi-coding-agent/dist
+    node "$dist/cli.js" --version
+    node "$src/test/participant-sdk-disposal.mjs" "$dist/index.js"
+    rm -rf source pi.tar.gz check-profile
+    mkdir -p "$home/bin"
+    cp "$src/distribution/narada-pi" "$home/bin/narada-pi.$$"
+    chmod +x "$home/bin/narada-pi.$$"
+    mv -f "$home/bin/narada-pi.$$" "$home/bin/narada-pi"
+    touch verified
+    select_release "${release##*/}"
+    echo "Start with: \"$home/bin/narada-pi\""
+    ;;
+  releases) ls -1 "$home/releases"; if [[ -f "$home/current" ]]; then echo "Current: $(<"$home/current")"; fi ;;
+  use) select_release "${2:?Specify a release from narada-pi releases}" ;;
+  *)
+    release="$home/releases/$(<"$home/current")"
+    [[ -f "$release/verified" ]] || { echo 'Install a release first.' >&2; exit 1; }
+    exec node "$release/node_modules/@earendil-works/pi-coding-agent/dist/cli.js" --no-extensions -e "$release/bundle" "$@"
+    ;;
+esac

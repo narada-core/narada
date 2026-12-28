@@ -2,18 +2,23 @@ import { createAgentSession, createExtensionRuntime, ModelRuntime, SessionManage
   type AgentSession, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { Choice, Completion } from './participant-files.js';
 import type { Meter } from './participant-usage.js';
+import { effective } from './participant-settings.js';
+import type { PublicFact } from './participant-memory.js';
+
+export type PublicRecall = { facts: PublicFact[]; tooLarge(): void };
 
 type Reply = Awaited<ReturnType<Completion>>;
 export type Channel = 'public' | 'private' | 'retry';
 type Request = {
-  actor: string; model: Choice; systemPrompt: string; content: string; channel: Channel;
-  options: NonNullable<Parameters<Completion>[2]>; meter: Meter; threshold?: number;
+  actor: string; model: Choice; systemPrompt: string; content: string; channel: Channel; recall?: PublicRecall;
+  options: NonNullable<Parameters<Completion>[2]>; meter: Meter; threshold?: number; routing?: boolean;
   tools: ToolDefinition[]; check(): void; allowed(name: string): boolean; accept?(reply: Reply): boolean;
 };
 type Memory = Exclude<Channel, 'retry'>;
 export type Sessions = {
-  run(request: Request): Promise<Reply>; reset(actor: string): void; close(): void;
-  compact(actor: string, channel: Memory, meter: Meter, signal: AbortSignal, threshold: number): Promise<string>;
+  publicContextPercent?(actor: string): number | undefined;
+  run(request: Request): Promise<Reply>; reset(actor: string, scope?: 'public' | 'all'): void; close(): void;
+  compact(actor: string, channel: Memory, meter: Meter, signal: AbortSignal, threshold: number, minimum?: number): Promise<string>;
 };
 
 function configureThreshold(session: AgentSession, model: Choice, percent: number) {
@@ -38,7 +43,23 @@ function isolatedResources(prompt: string) {
   };
 }
 
-type Binding = { execute?: (name: string, ...args: Parameters<ToolDefinition['execute']>) => ReturnType<ToolDefinition['execute']> };
+// Only accepted public turns can register facts. Pi keeps the original branch
+// even when a generated summary no longer contains the original user rows.
+function compactedInputs(manager: SessionManager, facts: Map<string, PublicFact[]>, window: number, warn: () => void) {
+  const branch = manager.getBranch();
+  const summary = [...branch].reverse().find(entry => entry.type === 'compaction');
+  if (!summary) return;
+  const cut = branch.findIndex(entry => entry.id === summary.firstKeptEntryId);
+  if (cut <= 0) return;
+  const past = branch.slice(0, cut).flatMap(entry => facts.get(entry.id) ?? []);
+  if (!past.length) return;
+  const content = JSON.stringify({ earlierPublicInputs: past.map(f => f.text), earlierPublicAuthors: past.map(f => f.author) });
+  // Do not undo compaction by reinserting an unbounded transcript.
+  if (Buffer.byteLength(content) > window / 4) { warn(); return; }
+  return content;
+}
+
+type Binding = { facts?: Map<string, PublicFact[]>; execute?: (name: string, ...args: Parameters<ToolDefinition['execute']>) => ReturnType<ToolDefinition['execute']> };
 
 // Register schemas once, but never retain the first turn's permissions, budget or signal.
 function bindTools(tools: ToolDefinition[], binding: Binding): ToolDefinition[] {
@@ -56,25 +77,31 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
   type Entry = { restoring?: boolean; model: Choice; manager: SessionManager; key: string; session?: AgentSession; binding: Binding; evidence: string[] };
   const publicSessions = new Map<string, Entry>();
   const privateSessions = new Map<string, Entry>();
-  const active = new Map<AgentSession, string>();
-  const versions = new Map<string, number>();
+  const active = new Map<AgentSession, { actor: string; channel: Channel }>();
+  const publicVersions = new Map<string, number>();
+  const privateVersions = new Map<string, number>();
   let closed = false;
-  function reset(actor: string) {
+  function reset(actor: string, scope: 'public' | 'all' = 'all') {
     for (const sessions of [publicSessions, privateSessions]) {
+      if (scope === 'public' && sessions === privateSessions) continue;
+      const versions = sessions === privateSessions ? privateVersions : publicVersions;
+      versions.set(actor, (versions.get(actor) ?? 0) + 1);
       const old = sessions.get(actor);
       sessions.delete(actor);
       if (old?.session && !active.has(old.session)) old.session.dispose();
     }
-    versions.set(actor, (versions.get(actor) ?? 0) + 1);
-    for (const [session, owner] of active) if (actor === owner) void session.abort();
+    for (const [session, owner] of active) {
+      if (actor === owner.actor && (scope === 'all' || owner.channel !== 'private')) void session.abort();
+    }
   }
   return {
     reset,
+    publicContextPercent(actor) { return publicSessions.get(actor)?.session?.getContextUsage()?.percent ?? undefined; },
     close() {
       closed = true;
-      for (const actor of new Set([...publicSessions.keys(), ...privateSessions.keys(), ...active.values()])) reset(actor);
+      for (const actor of new Set([...publicSessions.keys(), ...privateSessions.keys(), ...Array.from(active.values(), owner => owner.actor)])) reset(actor);
     },
-    async compact(actor, channel, meter, signal, threshold) {
+    async compact(actor, channel, meter, signal, threshold, minimum) {
       const history = channel === 'public' ? publicSessions : privateSessions;
       const entry = history.get(actor);
       if (!entry) return 'no history';
@@ -93,7 +120,8 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
           })).session;
         }
         if (signal.aborted || history.get(actor) !== entry) return 'cancelled';
-        active.set(session, actor);
+        if (minimum !== undefined && (session.getContextUsage()?.percent ?? 0) < minimum) return 'below minimum';
+        active.set(session, { actor, channel });
         configureThreshold(session, entry.model, threshold);
         signal.addEventListener('abort', abort, { once: true });
         const result = await session.compact();
@@ -114,8 +142,10 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
         }
       }
     },
-    async run({ actor, model, systemPrompt, content, channel, options, meter, tools, check, allowed, accept, threshold = 90 }) {
+    async run({ actor, model, systemPrompt, content, channel, options, meter, tools, check, allowed, accept, routing, recall, threshold = effective({}).compactThreshold }) {
       const history = channel === 'public' ? publicSessions : channel === 'private' ? privateSessions : undefined;
+      // Format retries are public work, even though they use temporary sessions.
+      const versions = channel === 'private' ? privateVersions : publicVersions;
       const version = versions.get(actor);
       const valid = () => {
         if (closed || versions.get(actor) !== version) throw Error('Participant session ended');
@@ -162,7 +192,9 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
       }
       configureThreshold(session, model, threshold);
       const checkpoint = manager.getLeafId();
-      active.set(session, actor);
+      const publicRecall = routing && channel === 'public' ? recall : undefined;
+      let warned = false;
+      active.set(session, { actor, channel });
       binding.execute = (name, ...args) => {
         valid();
         const tool = tools.find(t => t.name === name);
@@ -171,7 +203,29 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
       };
       const abort = () => void session.abort();
       const stream = session.agent.streamFunction;
+      // Pi persists the final assistant message before agent_end, then checks
+      // for automatic compaction before prompt() returns. Branching after
+      // prompt() would discard a summary that Pi just saved on this branch.
+      // Only the public router can accept a truncated proposal. Keep the same
+      // sanitized turn boundary as for a complete post, never a partial tool call.
+      const routable = (reply: Reply) => reply.stopReason === 'stop' || reply.stopReason === 'toolUse' ||
+        (reply.stopReason === 'length' && routing && channel === 'public' && !!accept);
+      let routed: Reply | undefined;
       const unsubscribe = session.subscribe(event => {
+        if (event.type === 'agent_end' && routing && channel === 'public' && last && last !== routed &&
+            routable(last)) {
+          const final = manager.getBranch().reverse().find(entry => entry.type === 'message' && entry.message.role === 'assistant');
+          if (!final?.parentId) return;
+          manager.branch(final.parentId);
+          const { api, provider, model: modelId, timestamp, usage } = last;
+          // Keep the original response for the router and meter only. The
+          // context estimate excludes the discarded proposal and its tool ID.
+          manager.appendMessage({ role: 'assistant', api, provider, model: modelId, timestamp,
+            content: [{ type: 'text', text: 'Turn complete.' }], stopReason: 'stop',
+            usage: { ...usage, output: 0, totalTokens: usage.input + usage.cacheRead + usage.cacheWrite } });
+          session.agent.state.messages = manager.buildSessionContext().messages;
+          routed = last;
+        }
         if (event.type === 'compaction_start') compacting = true;
         if (event.type === 'compaction_end') {
           compacting = false;
@@ -185,7 +239,7 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
         }
         if (event.type !== 'message_end' || event.message.role !== 'assistant') return;
         last = event.message;
-        meter.record(model, last);
+        meter.record(model, last, options.maxTokens);
       });
       options.signal?.addEventListener('abort', abort, { once: true });
       try {
@@ -198,14 +252,34 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
           if (compacting) return stream(selected, context, settings);
           if (last && !continuation) throw Error('Unexpected continuation');
           continuation = false;
+          // Add a request-only history row. Never persist it in Pi, summarize it
+          // again, or infer which entries were removed from the summary text.
+          if (publicRecall && binding.facts) {
+            const past = compactedInputs(manager, binding.facts, model.contextWindow, () => {
+              if (!warned) publicRecall.tooLarge();
+              warned = true;
+            });
+            if (past) context = { ...context, messages: [{ role: 'user', content: past, timestamp: 0 }, ...context.messages] };
+          }
           const cacheRetention = meter.options.cacheRetention ?? options.cacheRetention;
           return stream(selected, context, { ...settings, cacheRetention, maxTokens: options.maxTokens,
-            onPayload: meter.options.onPayload ?? settings?.onPayload });
+            onPayload: meter.options.onPayload ?? settings?.onPayload,
+            onResponse: meter.options.onResponse ? (response, resolved) => {
+              meter.options.onResponse?.(response, resolved);
+              return settings?.onResponse?.(response, resolved);
+            } : settings?.onResponse });
         };
         await session.prompt(content, { expandPromptTemplates: false });
         valid();
         if (!last) throw Error('Missing participant response');
-        failed = (last.stopReason !== 'stop' && last.stopReason !== 'toolUse') || (accept ? !accept(last) : false);
+        const accepted = routable(last) && (!accept || accept(last));
+        if (accepted && routing && channel === 'public' && routed !== last) throw Error('Missing public turn boundary');
+        if (accepted && publicRecall?.facts.length) {
+          const branch = manager.getBranch();
+          const input = branch.reverse().find(entry => entry.type === 'message' && entry.message.role === 'user');
+          if (input) (binding.facts ??= new Map()).set(input.id, publicRecall.facts);
+        }
+        failed = !accepted;
         return last;
       } finally {
         options.signal?.removeEventListener('abort', abort);
@@ -228,6 +302,7 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
 }
 
 function singleCall(reply: Reply) {
+  if (reply.stopReason === 'length') return;
   const visible = reply.content.filter(b => b.type !== 'thinking' && !(b.type === 'text' && !b.text.trim()));
   return visible.length === 1 && visible[0].type === 'toolCall' ? visible[0].name : undefined;
 }

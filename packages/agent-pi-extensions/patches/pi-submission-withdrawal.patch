@@ -1,0 +1,107 @@
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -160,6 +160,13 @@
+ 		this.messages.push(message);
+ 	}
+ 
++	remove(message: AgentMessage): boolean {
++		const index = this.messages.indexOf(message);
++		if (index < 0) return false;
++		this.messages.splice(index, 1);
++		return true;
++	}
++
+ 	hasItems(): boolean {
+ 		return this.messages.length > 0;
+ 	}
+@@ -320,6 +327,10 @@
+ 	}
+ 
+ 	/** Remove all queued steering messages. */
++	withdrawQueuedMessage(message: AgentMessage): boolean {
++		return this.steeringQueue.remove(message) || this.followUpQueue.remove(message);
++	}
++
+ 	clearSteeringQueue(): void {
+ 		this.steeringQueue.clear();
+ 	}
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -456,6 +456,31 @@
+ 	private readonly _receipts = new WeakMap<AgentMessage, object>();
+ 	private readonly _pendingReceipts = new WeakSet<object>();
+ 	private readonly _outcomes = new Map<object, (result: SubmissionOutcome) => void>();
++	private readonly _withdrawn = new WeakSet<object>();
++
++	private _withdrawSubmission(receipt: object): void {
++		if (!this._outcomes.has(receipt)) return;
++		for (const [messages, labels] of [[this._queuedSteers, this._steeringMessages], [this._queuedFollowUps, this._followUpMessages]] as const) {
++			const index = messages.findIndex(message => this._receipts.get(message) === receipt);
++			if (index < 0) continue;
++			if (!this.agent.withdrawQueuedMessage(messages[index])) return; // Already drained.
++			messages.splice(index, 1);
++			labels.splice(index, 1);
++			this._finishSubmission(receipt, "withdrawn");
++			this._emitQueueUpdate();
++			return;
++		}
++		// Preflight can be awaiting an input hook or authentication.
++		this._withdrawn.add(receipt);
++	}
++
++	private _skipWithdrawn(options: PromptOptions): boolean {
++		const receipt = options.submissionReceipt;
++		if (!receipt || !this._withdrawn.has(receipt)) return false;
++		this._finishSubmission(receipt, "withdrawn");
++		options.preflightResult?.("handled");
++		return true;
++	}
+ 	private _disposed = false;
+ 
+ 	private _finishSubmission(receipt: object | undefined, result: SubmissionOutcome): void {
+@@ -2338,7 +2363,7 @@
+ 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
+ 		try {
+ 			prepared = await this._preparePrompt(text, options);
+-			if (!prepared) return;
++			if (!prepared || this._skipWithdrawn(options)) return;
+ 			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
+ 			if (this.isStreaming) {
+ 				await this._queuePrompt(prepared.text, prepared.images, options);
+@@ -2348,6 +2373,7 @@
+ 		} finally {
+ 			this._promptPreflightCount--;
+ 		}
++		if (this._skipWithdrawn(options)) return;
+ 		// Check again: validating auth and returning from the awaits above yield, so a prompt sent in
+ 		// the same tick may have started a run meanwhile (#12186). Starting a second run would fail in
+ 		// agent.prompt() after before_agent_start ran and nextTurn messages were consumed. No await
+@@ -2713,7 +2739,7 @@
+ 	 */
+ 	async sendUserMessage(
+ 		content: string | (TextContent | ImageContent)[],
+-		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; compactionCurrent?: () => boolean; onSubmission?: (receipt: object, outcome: Promise<SubmissionOutcome>) => void },
++		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; compactionCurrent?: () => boolean; onSubmission?: (receipt: object, outcome: Promise<SubmissionOutcome>, withdraw: () => void) => void },
+ 	): Promise<void> {
+ 		if (this._disposed) throw new Error("Session disposed");
+ 		// The caller can register this identity but cannot supply or reuse one.
+@@ -2722,7 +2748,7 @@
+ 		if (options?.onSubmission) {
+ 			const outcome = Promise.withResolvers<SubmissionOutcome>();
+ 			this._outcomes.set(submissionReceipt, outcome.resolve);
+-			try { options.onSubmission(submissionReceipt, outcome.promise); }
++			try { options.onSubmission(submissionReceipt, outcome.promise, () => this._withdrawSubmission(submissionReceipt)); }
+ 			catch (error) {
+ 				this._finishSubmission(submissionReceipt, "rejected");
+ 				throw error;
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -2172,7 +2172,7 @@
+ export type SubmissionOutcome = "consumed" | "handled" | "withdrawn" | "rejected" | "replaced";
+ export type SendUserMessageHandler = (
+ 	content: string | (TextContent | ImageContent)[],
+-	options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; compactionCurrent?: () => boolean; onSubmission?: (receipt: object, outcome: Promise<SubmissionOutcome>) => void },
++	options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; compactionCurrent?: () => boolean; onSubmission?: (receipt: object, outcome: Promise<SubmissionOutcome>, withdraw: () => void) => void },
+ ) => void;
+ 
+ export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;

@@ -257,9 +257,9 @@ export default function (
 		request.reply(delivery ? "wait" : paused ? "paused" : "ready");
 	});
 	pi.registerCommand("on-context-threshold", {
-		description: "Manage saved context-usage triggers. Use list to browse.",
+		description: "Open the context trigger list. Use help for direct commands.",
 		handler: async (args, ctx) => {
-			const input = args.trim();
+			const input = args.trim() || "list";
 			if (input === "check") {
 				if (!ctx.isIdle()) return ctx.ui.notify("An agent run is active; triggers will be checked when it settles.", "info");
 				return evaluate(ctx, true);
@@ -282,7 +282,7 @@ export default function (
 				const promptText = (t: Trigger) => t.snippetId ? linked(t)?.text ?? `${linkIssue()}. This trigger will not run.` : t.prompt;
 				const describe = (name: string, t: Trigger) => `${name}: ${t.enabled ? "On" : "Off"} · ${t.mode === "window" ? "once per context window" : t.mode} · ${t.percent}%${t.snippetId ? linked(t) ? ` · Snippet: ${linked(t)!.title.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ")}` : ` · ${linkIssue()}` : ""}`;
 				const show = (name: string, t: Trigger) => ctx.ui.notify(`${describe(name, t)}\n\nCurrent text:\n${promptText(t)}`, "info");
-				if (!verb) return ctx.ui.notify("Use /on-context-threshold list to manage triggers, or /on-context-threshold help for direct commands.", "info");
+				if (!verb) return ctx.ui.notify(help, "info");
 				if (verb === "help") return ctx.ui.notify(help, "info");
 				if (browsing) {
 					const { matchesKey } = await tuiHelpers().catch(error => { exit = true; throw error; });

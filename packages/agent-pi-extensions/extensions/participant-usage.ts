@@ -145,14 +145,49 @@ export function publicFailure(reply: Awaited<ReturnType<Completion>>) {
   if (/unauthorized|invalid.api.key|token expired|\b401\b/i.test(message)) return 'authentication error';
   if (/context.length|context window|too many tokens/i.test(message)) return 'context limit reached';
   if (/timed? ?out|timeout/i.test(message)) return 'request timeout';
+  if (earlyStreamEnd.test(message)) return 'stream ended before completion';
   if (/socket|econnreset|fetch failed|connection (closed|lost)|network error/i.test(message)) return 'connection error';
   if (/invalid.request|invalid input|not supported|\b400\b/i.test(message)) return 'request rejected';
   return 'incomplete provider response';
 }
 
+// Only fixed labels and numeric counters may leave the provider boundary.
+// Error strings and response headers can contain prompts, credentials or URLs.
+export type CallDiagnostic = {
+  stop: string; failure?: string; http?: number; code?: string; output?: number; limit?: number;
+  reasoning?: number; reasoningBudget?: number;
+  transportCode?: string; streamEnd?: 'before_completion' | 'unknown';
+};
+// Pi exposes the final error, not the raw provider events. A socket error alone
+// does not establish whether the provider sent a terminal event.
+const earlyStreamEnd = /OpenAI Responses stream ended before a terminal response event|WebSocket stream closed before response\.completed/i;
+const transportCodes = ['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH'];
+function transportDiagnostic(message: string) {
+  const streamEnd = earlyStreamEnd.test(message) ? 'before_completion' as const : 'unknown' as const;
+  const known = transportCodes.find(value => new RegExp(`\\b${value}\\b`, 'i').test(message));
+  const close = /\bWebSocket closed (100[0-3]|100[5-9]|101[0-5])\b/i.exec(message);
+  const transportCode = known ?? (close ? `WS_${close[1]}` : /WebSocket (stream )?closed/i.test(message) ? 'WS_CLOSED'
+    : streamEnd === 'before_completion' ? 'STREAM_EOF' : /\bfetch failed\b/i.test(message) ? 'FETCH_FAILED' : 'unknown');
+  return { transportCode, streamEnd };
+}
+const knownCodes = [...transportCodes, 'server_error', 'rate_limit_exceeded', 'context_length_exceeded', 'invalid_request_error',
+  'insufficient_quota', 'overloaded_error', 'content_filter', 'max_output_tokens'];
+function diagnostic(reply: Awaited<ReturnType<Completion>>, limit?: number, http?: number): CallDiagnostic {
+  const stop = ['stop', 'toolUse', 'length', 'aborted', 'error'].includes(reply.stopReason) ? reply.stopReason : 'unknown';
+  const failure = publicFailure(reply);
+  const code = failure && knownCodes.find(value => new RegExp(`\\b${value}\\b`, 'i').test(reply.errorMessage ?? ''));
+  const output = reply.usage?.output;
+  const transport = stop === 'error' ? transportDiagnostic(reply.errorMessage ?? '') : undefined;
+  // Pi also emits zero when the provider omits the reasoning breakdown.
+  const reasoning = reply.usage?.reasoning;
+  const split = reasoning && Number.isSafeInteger(reasoning) && reasoning > 0 && reasoning <= output ? { reasoning } : {};
+  return { stop, failure, code, http, limit, ...transport, ...split, output: measured(reply.usage) && Number.isSafeInteger(output) && output >= 0 ? output : undefined };
+}
+
 export type Meter = {
   options: NonNullable<Parameters<Completion>[2]>;
-  record(model: Choice, reply: Awaited<ReturnType<Completion>>): void;
+  record(model: Choice, reply: Awaited<ReturnType<Completion>>, limit?: number, reasoningBudget?: number): void;
   compaction?(model: Choice, usage: UsageRecord['usage']): void;
 };
 
@@ -179,23 +214,29 @@ export function participantUsage(pi: ExtensionAPI, current: () => boolean, warn:
     publicTurn(main?: Row) {
       const turn = randomUUID(), rows: Rows = new Map();
       return {
-        call(source: Source, history: { reason: 'session' | 'temporary'; rows: number }, retry: boolean): Meter {
-          let call = 0, prepared: Fingerprint | undefined;
+        call(source: Source, history: { reason: 'session' | 'temporary'; rows: number }, retry: boolean,
+          observe?: (result: CallDiagnostic) => void): Meter {
+          let call = 0, prepared: Fingerprint | undefined, status: number | undefined;
           return { compaction(model, usage) {
             if (current()) safely(() => {
               const note = JSON.stringify({ ...source, turn, history, phase: 'compaction' });
               pi.appendUsage({ kind: 'participant', provider: model.provider, model: model.id, note, usage: nativeUsage(usage) });
               add(rows, source, `${model.provider}/${model.id}`, usage);
             });
-          }, options: { onPayload(payload, resolved) {
+          }, options: { onResponse(response) {
+            const value = response.status;
+            status = Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
+          }, onPayload(payload, resolved) {
             if (resolved.api !== 'openai-codex-responses') return;
             try { prepared = fingerprint(payload, resolved.baseUrl); } catch { prepared = undefined; }
-          } }, record(model, reply) {
+          } }, record(model, reply, limit, reasoningBudget) {
             const phase = call++ ? 'continuation' : retry ? 'retry' : 'initial';
             if (current()) safely(() => {
               const cacheCheck = prepared && compare(previous.get(source.id), prepared);
-              const failure = publicFailure(reply);
-              const note = JSON.stringify({ ...source, turn, history, phase, cacheCheck, failure });
+              const result = { ...diagnostic(reply, limit, status), reasoningBudget };
+              observe?.(result);
+              const { failure } = result;
+              const note = JSON.stringify({ ...source, turn, history, phase, cacheCheck, ...result });
               if (prepared && cacheCheck) {
                 if (!failure) previous.set(source.id, prepared);
                 cacheChecks.set(source.id, `[${source.actor}] Codex · ${describe(cacheCheck)} · ${measured(reply.usage) ? number(reply.usage.cacheRead) : 'unknown'} cached tokens · ${history.rows} rows (${history.reason}, ${phase})`);
@@ -207,6 +248,7 @@ export function participantUsage(pi: ExtensionAPI, current: () => boolean, warn:
               add(rows, source, label, reply.usage);
             });
             prepared = undefined;
+            status = undefined;
           } };
         },
         finish() {

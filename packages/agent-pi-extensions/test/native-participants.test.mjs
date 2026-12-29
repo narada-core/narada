@@ -1657,7 +1657,7 @@ test('permissions grid edits the same settings and bulk actions do not relax blo
   h.tools().push('read');
   await h.command('connect local/one local/two');
   await h.command('publication B deny');
-  const screens = await h.menu('Permissions', [0, 0], 'On', [0, 1], 'On demand', [1, 1], 'On', [1, 0], 'On');
+  const screens = await h.menu('Permissions', [0, 0], 'On', [0, 1], 'On demand', [1, 1], 'On', [1, 0], 'View participant configuration: Off', 'Back');
   assert.match(screens[0].title, /A · Files: Off/);
   assert.ok(screens[0].narrow.every(line => line.replace(/\x1b\[[0-9;]*m/g, '').length <= 42), JSON.stringify(screens[0].narrow));
   assert.match(await h.manage('status'), /File access: on.*Share tool results: on demand/s);
@@ -3028,8 +3028,8 @@ test('participant menu connects two models and applies settings to the selected 
   await menu('A (', 'Pause participant');
   assert.match((await menu('Status', 'Close viewer'))[0].title, /Paused/);
   await menu('A (', 'Resume participant');
-  await menu('Main model permissions: Off', 'On');
-  assert.match(notices.at(-1), /management: on/);
+  await menu('Main model permissions: Off', 'View participant configuration: Off', 'Back');
+  assert.match(notices.at(-1), /permissions: 1 on/);
   await menu('Disconnect');
   assert.match((await menu('Status', 'Close viewer'))[0].title, /management: off.*Disconnected/);
   assert.deepEqual(requests, []);
@@ -3794,6 +3794,97 @@ test('reload cannot transfer authority to another session or restore a partial l
   await h.fire('session_start', { reason: 'reload' });
   await h.command('status');
   assert.match(h.notices.at(-1), /management: off. Disconnected/);
+});
+
+test('uniform instruction edits survive restart without granting other operations', async t => {
+  const h = setup(t, silent);
+  await h.command('connect local/one local/two');
+  await h.menu('Main model permissions: Off', 'Edit participant instructions: Off', 'Back');
+  assert.equal((await h.manage('permissions')).match(/: On/g).length, 1);
+  for (const cmd of ['status', 'instructions A show', 'instructions default clear', 'settings A instructions bypass', 'management on', 'publication B allow', 'disconnect']) await assert.rejects(h.manage(cmd));
+  await h.manage('instructions A set First  task.\nSecond task.');
+  await h.manage('instructions B set Separate task.');
+  await assert.rejects(h.manage('instructions A append ' + 'x'.repeat(4000)), /4,000/);
+  await h.fire('session_shutdown', { reason: 'quit' });
+  const second = setup(t, silent, { dir: h.dir });
+  await second.fire('session_start', { reason: 'startup' });
+  await assert.rejects(second.manage('status'), /View participant/);
+  await second.command('management view on');
+  assert.equal(await second.manage('instructions A show'), 'First  task.\nSecond task.');
+  assert.equal(await second.manage('instructions B show'), 'Separate task.');
+  await second.command('management default-instructions on');
+  await second.manage('instructions default set Shared');
+  await second.manage('instructions A inherit');
+  await second.manage('instructions A append More');
+  assert.equal(await second.manage('instructions A show'), 'Shared\nMore');
+  await second.manage('instructions B clear');
+  assert.equal(await second.manage('instructions B show'), 'No instructions.');
+  await second.menu('Main model permissions: On', 'Reset permissions', 'Back');
+  await assert.rejects(second.manage('permissions'), /management is off/);
+  await second.fire('session_shutdown', { reason: 'quit' });
+});
+
+test('delegated operations check the grant, setting scope and value', async t => {
+  const h = setup(t, silent, { createSessions: () => ({ close() {}, reset() {}, async compact() { return 'no history'; } }) });
+  h.tools().push('read');
+  h.ctx.modelRegistry.getAvailable = () => ['one', 'two'].map(id => ({ provider: 'local', id, reasoning: true, api: 'openai-responses', maxTokens: 500 }));
+  await h.command('management view on');
+  const run = async (key, command) => {
+    await assert.rejects(h.manage(command), /Required permission/);
+    await h.command(`management ${key} on`);
+    await h.manage(command);
+    await h.command(`management ${key} off`);
+  };
+  await run('add', 'add local/one');
+  await run('name', 'name A Luna');
+  await run('pause', 'pause A');
+  await run('resume', 'resume A');
+  await run('publication', 'publication A deny');
+  await run('delivery', 'delivery deny T A');
+  await run('context', 'context A exclude P');
+  for (const [key, change] of Object.entries({ conversation: 'A direct off', model: 'A thinking low', resources: 'A output 300',
+    compaction: 'A compactThreshold 45', session: 'session members 4', defaults: 'default output 450', context: 'A cache none' })) await run(key, `settings ${change}`);
+  assert.equal(JSON.parse(await h.manage('settings A show')).output, 300);
+  assert.equal(JSON.parse(await h.manage('settings default show')).output, 450);
+  await h.command('management resources on');
+  await assert.rejects(h.manage('settings A output 501'), /Invalid/);
+  await h.command('management defaults on');
+  for (const change of ['default members 1', 'default instructions bypass', 'default output -1', 'A output 10', 'session output 20', 'default __proto__ x']) await assert.rejects(h.manage(`settings ${change}`));
+  await run('compact', 'compact A');
+  await run('clear-memory', 'clear-memory A');
+  await run('files', 'files A read');
+  assert.match(await h.manage('status'), /File access: on/);
+  await run('replace', 'replace A local/two');
+  assert.match(await h.manage('status'), /local\/two\): deny; File access: off/);
+  assert.match(await h.manage('context A show'), /excluded: P/);
+  await run('add', 'add local/one');
+  await run('remove', 'remove B');
+  await h.command('management remove on');
+  await assert.rejects(h.manage('remove A'), /Disconnect all/);
+  await h.command('management disconnect on');
+  await h.manage('disconnect');
+});
+
+test('an old management grant restores only the original commands, including context filters', async t => {
+  const h = setup(t, silent);
+  await h.command('connect local/one');
+  await h.fire('session_shutdown', { reason: 'quit' });
+  const file = join(h.dir, readdirSync(h.dir).find(n => n.endsWith('.connection.json')));
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  delete saved.grants;
+  delete saved.legacyContext;
+  saved.management = true;
+  writeFileSync(file, JSON.stringify(saved));
+  await h.fire('session_start', { reason: 'startup' });
+  await h.manage('context A exclude P');
+  await assert.rejects(h.manage('instructions A clear'), /Required permission/);
+  await assert.rejects(h.manage('settings A evidence on'), /filters only/);
+  await h.command('management instructions on');
+  await reload(h);
+  await assert.rejects(h.manage('settings A evidence on'), /filters only/);
+  await h.manage('instructions A set New task');
+  await h.command('management context on');
+  await h.manage('settings A evidence on');
 });
 
 test('management can be enabled before connect, without granting provider access', async t => {

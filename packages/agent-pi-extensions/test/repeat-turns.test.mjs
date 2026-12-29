@@ -23,11 +23,12 @@ function createHarness(events = { on() {}, off() {}, emit() {} }) {
   };
   extension(pi);
   const context = {
-    mode: 'tui',
+    mode: 'tui', hasUI: true,
     cwd: 'C:/Users/andrey/src/narada',
     isIdle: () => true,
     abort() {},
     ui: {
+      select: (_, options) => options.find(x => ['Start', 'Resume', 'Restart', 'Close'].includes(x)),
       setStatus() {},
       notify(message, level) { notifications.push({ message, level }); },
     },
@@ -274,7 +275,104 @@ test('repeat-cycle snapshots eligible inputs and replays them in order', async (
   await h.commands.get('repeat-cycle').handler('2 2', h.context);
   await input('later');
   for (let i = 0; i < 4; i++) await completeIteration(h, 'done');
-  assert.deepEqual(h.sent, ['second', 'injected', 'second', 'injected']);
+  assert.deepEqual(h.sent, ['first', 'second', 'first', 'second']);
+});
+
+function cycleSession(branch = []) {
+  const h = createHarness();
+  h.context.sessionManager = { getBranch: () => [...branch, ...h.entries.map(({type, data}) => ({ type: 'custom', customType: type, data }))] };
+  h.command = (name, args = '') => h.commands.get(`repeat-${name}`).handler(args, h.context);
+  h.input = (text, source = 'interactive', images) => h.handlers.get('input')({ text, source, images }, h.context);
+  h.reopen = async () => {
+    await h.handlers.get('session_shutdown')({}, h.context);
+    const next = cycleSession(structuredClone(h.context.sessionManager.getBranch()));
+    await next.handlers.get('session_start')({}, next.context);
+    return next;
+  };
+  return h;
+}
+
+test('only started operator submissions count when Pi supplies receipts', async () => {
+  const h = cycleSession(), receipt = {};
+  for (const [text, submissionReceipt] of [['go', receipt], ['withdrawn', {}]]) {
+    await h.handlers.get('input')({ source: 'interactive', text, submissionReceipt }, h.context);
+  }
+  const start = submissionReceipt => h.handlers.get('message_start')({ message: { role: 'user' }, submissionReceipt }, h.context);
+  await start({}); await start(receipt); await start(receipt);
+  await h.command('cycle', '2 1'); assert.deepEqual(h.sent, []);
+  await h.command('cycle', '1 1'); assert.deepEqual(h.sent, ['go']);
+});
+
+test('a failed automatic compaction stops the cycle and preserves the next step', async () => {
+  const h = cycleSession(); await h.input('first'); await h.input('second');
+  await h.command('cycle', '2 1'); h.context.isIdle = () => false;
+  await completeIteration(h, 'ok');
+  await h.handlers.get('session_compact_failed')({ reason: 'threshold', errorMessage: 'offline' }, h.context);
+  assert.equal(h.entries.at(-1).data.active, false);
+  const next = await h.reopen(); await next.command('resume'); assert.deepEqual(next.sent, ['second']);
+});
+
+test('Grothendieck: compaction after step 3 does not stall or rotate the next selection', async () => {
+  const h = cycleSession([{ type: 'message', message: { role: 'user', content: 'unknown legacy source' } }]);
+  const prompts = ['question', 'search', 'deeper', 'try', 'try more'];
+  for (const text of prompts) await h.input(text);
+  await h.input('scheduled', 'extension'); await h.input('/repeat-cycle 5 1'); await h.input('image', 'interactive', [{}]);
+  await h.command('cycle', '6 1'); assert.deepEqual(h.sent, []);
+  await h.command('cycle', '5 1');
+  for (let i = 0; i < 3; i++) {
+    await h.input(h.sent[i], 'extension');
+    if (i === 2) h.context.isIdle = () => false;
+    await completeIteration(h, 'done');
+  }
+  assert.deepEqual(h.sent, prompts.slice(0, 3));
+  await h.handlers.get('session_compact')({}, h.context);
+  h.context.isIdle = () => true;
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.deepEqual(h.sent, prompts.slice(0, 4));
+  await completeIteration(h, 'done'); await completeIteration(h, 'done');
+  await h.command('cycle', '5 2 --yes');
+  for (let i = 0; i < 10; i++) await completeIteration(h, 'done');
+  assert.deepEqual(h.sent, [...prompts, ...prompts, ...prompts]);
+});
+
+test('review, cancel, edit and skip review; restart preserves exact sequence across new input and reload', async () => {
+  const h = cycleSession();
+  await h.input('duplicate'); await h.input('duplicate');
+  h.context.ui.select = (_, rows) => { assert.deepEqual(rows.slice(0, 2), ['1. duplicate', '2. duplicate']); return 'Cancel'; };
+  await h.command('cycle', '2 1'); assert.deepEqual(h.sent, []);
+  const choices = ['2. duplicate', 'Start'];
+  h.context.ui.select = () => choices.shift(); h.context.ui.editor = () => 'edited';
+  await h.command('cycle', '2 1'); await completeIteration(h, 'ok'); await completeIteration(h, 'ok');
+  await h.input('later');
+  const next = await h.reopen();
+  await next.command('resume'); assert.deepEqual(next.sent, []);
+  next.context.ui.select = () => assert.fail('unexpected review');
+  await next.command('restart', '--yes'); await completeIteration(next, 'ok'); await completeIteration(next, 'ok');
+  assert.deepEqual(next.sent, ['duplicate', 'edited']);
+  assert.equal(parseRepeatCycleInvocation('2 1 --yes --yes'), null);
+  assert.equal(parseRepeatCycleInvocation('2 1 --yes --notify --compact-every 1').yes, true);
+});
+
+test('restart recovery retries only the unconfirmed step, never runs automatically, respects cancel', async () => {
+  const h = cycleSession();
+  await h.input('one'); await h.input('two');
+  await h.command('cycle', '2 2'); await completeIteration(h, 'done');
+  assert.deepEqual(h.sent, ['one', 'two']);
+  const next = await h.reopen(); assert.deepEqual(next.sent, []);
+  await next.command('status'); await next.command('resume');
+  for (let i = 0; i < 3; i++) await completeIteration(next, 'ok');
+  assert.deepEqual(next.sent, ['two', 'one', 'two']);
+  await next.command('restart'); await next.command('cancel');
+  const closed = await next.reopen(); await closed.command('resume'); assert.deepEqual(closed.sent, []);
+});
+
+test('cancelling while automatic compaction is busy prevents a delayed dispatch', async () => {
+  const h = cycleSession(); await h.input('go'); await h.command('cycle', '1 2');
+  h.context.isIdle = () => false; await completeIteration(h, 'ok'); await h.command('cancel');
+  h.context.isIdle = () => true;
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.deepEqual(h.sent, ['go']);
+  assert.equal(h.entries.at(-1).data.active, false);
 });
 
 test('a due threshold runs between cycle iterations in either handler order', async t => {

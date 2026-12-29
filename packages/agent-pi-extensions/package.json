@@ -29,7 +29,8 @@
       "./extensions/turn-duration.ts",
       "./extensions/session-bookmarks.ts",
       "./extensions/turn-watcher.ts",
-      "./extensions/participants.ts"
+      "./extensions/participants.ts",
+      "./extensions/tool-view.ts"
     ]
   },
   "scripts": {

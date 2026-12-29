@@ -15,9 +15,9 @@ bash distribution/narada-pi install
 "$HOME/.narada-pi/bin/narada-pi"
 ```
 
-The installer downloads the Pi v1.11.0 source from GitHub, verifies its SHA-256 digest, applies the three patches and builds the changed runtime modules against locked npm dependencies. It loads all 15 extensions and runs the SDK checks before it selects the release. The build is for runtime use, not a replacement SDK for development. No Narada checkout, Marici project or MCP installation is necessary.
+The installer downloads the Pi v1.11.0 source from GitHub, verifies its SHA-256 digest, applies the three patches and builds the changed runtime modules against locked npm dependencies. It loads all 16 extensions and runs the SDK checks before it selects the release. The build is for runtime use, not a replacement SDK for development. No Narada checkout, Marici project or MCP installation is necessary.
 
-The launcher uses the standard Pi profile but disables automatic extension discovery. Only the 15 package extensions are requested. It does not replace `pi` or register a global package. Do not also install this package with `pi install` for this launcher. To use a separate profile, set `PI_CODING_AGENT_DIR` before launch. Use `/login` if necessary.
+The launcher uses the standard Pi profile but disables automatic extension discovery. Only the 16 package extensions are requested. It does not replace `pi` or register a global package. Do not also install this package with `pi install` for this launcher. To use a separate profile, set `PI_CODING_AGENT_DIR` before launch. Use `/login` if necessary.
 
 To upgrade, repeat the install command from a newer package. To list releases or select an earlier installation, run:
 
@@ -29,7 +29,7 @@ To upgrade, repeat the install command from a newer package. To list releases or
 Set `NARADA_PI_HOME` to an absolute path to change the installation directory. Use the same value for installation and launch. To make a transfer archive from this directory, run:
 
 ```bash
-tar -czf narada-pi-1.11.0-narada.2.tar.gz INSTALL.md README.md package.json distribution patches extensions communication test/participant-sdk-disposal.mjs
+tar -czf narada-pi-1.11.0-narada.3.tar.gz INSTALL.md README.md package.json distribution patches extensions communication test/participant-sdk-disposal.mjs
 ```
 
 ## Extensions only (existing Pi runtime)
@@ -42,6 +42,18 @@ pi install /absolute/path/to/narada/packages/agent-pi-extensions
 
 Use `pi install -l` when the package should be recorded in project-local Pi
 settings. Pi must trust the project before loading project-local resources.
+
+## Tool output display
+
+The terminal starts each session with `Tool view: hide · shells hidden · F8: compact`. Press **F8** or **Ctrl+Shift+M** to change the view. The footer shows the current view and the next view.
+
+```text
+hide → compact → single-line → model-visible → full-output → hide
+```
+
+**Hide** removes supported built-in tool calls and text results from the display. **Compact** shows Pi's preview. **Single-line** shows the first line of the call only. **Model-visible** uses the same native preview as **Compact**. **Full-output** expands Pi's output. These settings do not stop tools, change the results sent to Main or remove data from session history. Pi can display images separately. Do not use this setting to protect secrets.
+
+The package controls `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls` and `powershell` when Pi supplies them. Extension tools keep their own renderers. Hidden previews supply no rendered text to participants. Separate tool result sharing permissions still apply. If `narada-mcp` supplies the tool view, the package leaves the keys and footer to that extension.
 
 ## Auto-response
 
@@ -122,7 +134,9 @@ Confirm the provider. Continue to type in the normal Pi editor. O identifies nat
 | `/participants settings A` | Open **Settings** for participant A. |
 | `/participants usage` | Show session totals, cache statistics, Main context use and the last request size for each participant. |
 | `/participants name A Luna` | Name participant A. Use `/participants name A -` to remove the name. |
-| `/participants management on` | Let the main model manage connected participants. Default: off. |
+| `/participants management` | Select the operations that Main can perform in this chat. |
+| `/participants management instructions on` | Let Main change public instructions for individual participants. |
+| `/participants management on` | Restore the old permission set only. This does not permit instruction changes. |
 | `/participants management off` | Remove the main model's management access. |
 | `/participants publication A allow` | Publish replies automatically. This is the default on each connection. |
 | `/participants publication A approve` | Require review before each post. |
@@ -133,7 +147,7 @@ Confirm the provider. Continue to type in the normal Pi editor. O identifies nat
 | `/participants delivery deny T A` | Stop future delivery of rendered tool text to A. This does not remove earlier deliveries. |
 | `/participants context A exclude T` | Omit new tool rows from A's provider requests. |
 | `/participants context A show` | Show the Pi session mode and excluded authors. |
-| `/participants clear-memory A` | Confirm to clear A’s public and private session memory. Only the operator can do this. |
+| `/participants clear-memory A` | Confirm to clear A’s public and private session memory. |
 | `/participants context A exclude P` | Omit P's replies from A's model requests. Use `include P` to reverse this. |
 | `/participants context A reset` | Clear exclusions for new messages. |
 | `/participants pause A` | Pause A only. Cancel A's requests. Keep A's settings and drafts. |
@@ -197,7 +211,7 @@ Select **Effective settings and permissions** to check which rules apply to a pa
 
 Open `/participants`, select a participant, then select **Instructions**. **Inherited** uses the current session default. **Edit** opens the existing text in a multiline editor. Press Shift+Enter for a new line, Enter to save **Custom** instructions (up to 4,000 characters), or Esc to cancel. For long text, select **View full instructions** and scroll with ↑ and ↓.
 
-**Clear** sets the participant to **None**. The participant then ignores the session instructions, even if they change. **Use session default** restores **Inherited**. Edit the session instructions in **Default settings → Conversation → Instructions**. These instructions do not apply to private messages. `/participants status` and `manage_participants status` show the full effective text and its source. When you enable management, Main can read these instructions but cannot change them. Do not put secrets in this field.
+**Clear** sets the participant to **None**. The participant then ignores the session instructions, even if they change. **Use session default** restores **Inherited**. Edit the session instructions in **Default settings → Conversation → Instructions**. These instructions do not apply to private messages. `/participants status` and `manage_participants status` show the full effective text and its source. Main needs **View participant configuration** to read these instructions. It needs a separate permission to change them. Do not put secrets in this field.
 
 Use **Session settings** for controls that apply to the entire session. Use **Default settings** to change inherited values. **Default settings** and each participant's **Settings** have the same groups. The individual menu also has shortcuts for instructions, file limits and compaction. Resetting one group of settings does not reset the other scope. **Built-in** and **Session** show their source. A participant uses **Inherited** values unless you select an **Override**. Select **Inherit default** for one field or **Reset settings** for all fields at that level. Review pending drafts and wait for requests to finish before changes. Changes apply to the next request. Session defaults, including additional instructions, are plaintext in a session-specific `.settings.json` file in `native-participants/`. Overrides stay with a member across list edits, `/reload` and restarts in the same session. Removal or disconnect clears them. Settings do not grant file or management access. **Restrictions** lists fixed rules.
 
@@ -234,11 +248,43 @@ Select a participant to open its menu. The title shows the participant and menu 
 
 Open **Message sharing** and select a source. **Delivery** controls which new messages reach the participant. **Model context** controls whether its requests can include those messages. Both must permit the source. **Clear all context exclusions** does not change delivery rules. To control full tool output, use **Settings → Context and caching → Share tool results**.
 
-**File access (off by default).** Open `/participants`, select a participant, then select **File access: Off → On**. Check the provider and confirm. Select **File access: On → Off** and confirm to revoke access. Use `/participants status` to check each participant. If access is unavailable, activate Pi’s built-in `read` tool. If the read limit is zero, set **File access → File limits → File reads per request** to 1 or more. A limit does not grant permission. **Share tool results** does not grant permission either. Only the operator menu can change this setting. Neither a name in a message nor the management tool grants access. The same participant keeps permission after `/reload`, a restart, a rename or a change to another participant. Removing the participant, disconnecting or losing the built-in reader clears permission. A new participant starts without permission, even if it uses the same name, model or slot. Permission applies only to the original session and working directory.
+**File access (off by default).** Open `/participants`, select a participant, then select **File access: Off → On**. Check the provider and confirm. Select **File access: On → Off** and confirm to revoke access. Use `/participants status` to check each participant. If access is unavailable, activate Pi’s built-in `read` tool. If the read limit is zero, set **File access → File limits → File reads per request** to 1 or more. A limit does not grant permission. **Share tool results** does not grant permission either. Main can grant or revoke access without another confirmation only if you enable **Modify file access**. A name in a message does not grant access. The same participant keeps permission after `/reload`, a restart, a rename or a change to another participant. Removing the participant, disconnecting or losing the built-in reader clears permission. A new participant starts without permission, even if it uses the same name, model or slot. Permission applies only to the original session and working directory.
 
 By default, a participant with permission can read one text file per new operator request in Main or `/dm`. Give the exact path. This uses Pi's built-in `read` and Main's working directory. Main must have the built-in reader active. **The reader runs as your OS account and does not run other extensions' permission hooks.** This includes absolute paths outside the project. Do not enable it if you rely on those hooks or do not trust the provider with local files. There is no write or shell access. The provider can receive file text in later calls in the same session. Pi does not write the file result to the participant journal or the T preview stream. A participant can quote the text in a reply. Revocation cannot recall sent data.
 
-Only the operator can grant management access. You can run `/participants management on` before or after you connect. If disconnected, the main model can only check status. In the same Pi session, `/reload` and restart restore the connected models in order, names, publication rules, pause state and management permission. It reopens the same delivery and context settings. It discards pending drafts. If any model is unavailable, all participants stay disconnected and management is off. An explicit disconnect prevents automatic reconnection. The `manage_participants` tool lets the main model check status, disconnect, and change publication, delivery and context settings. These changes can send more data to connected providers. Disconnect or turn management off to revoke access. Another session does not inherit access. Turning access off does not undo changes. Only the operator can pause or resume a participant, connect providers, review drafts or abandon interrupted runs. Side participants do not get this tool.
+### Delegate participant management
+
+Open `/participants` → **Main model permissions**. Select a row to switch it on or off. All 22 switches start off. Only the operator can change them. Each switch applies to all current and future participants in this chat. Main selects one participant for each individual change. Side participants do not get `manage_participants`.
+
+To let Main read and edit public instructions only, select **Reset permissions**, then enable **View participant configuration** and **Edit participant instructions**. Or use these operator commands:
+
+```text
+/participants management off
+/participants management view on
+/participants management instructions on
+```
+
+Main can use `manage_participants` with `permissions` to check its grants and `instructions A set Check the proof independently.` to change A's instructions. `append` adds text to the effective instructions, `clear` selects **None**, and `inherit` restores the session default. None of these operations changes private instructions.
+
+Use `/participants management KEY on|off` for one switch. The table shows the keys and Main's tool commands. Replace `A` with the participant ID.
+
+| Key | Tool command or effect |
+|---|---|
+| `view` | `status`, `instructions A show`, `settings A show`, `delivery show`, `context A show`. Also permits inspection of defaults and session settings. |
+| `instructions`, `default-instructions` | `instructions A set TEXT` or `instructions default set TEXT`, respectively. |
+| `name`, `pause`, `resume` | `name A Luna`, `pause A`, `resume A`. |
+| `add`, `remove`, `replace` | `add provider/model`, `remove A`, `replace A provider/model`. Removing the last participant also requires `disconnect`. |
+| `publication`, `delivery`, `context` | `publication A approve`, `delivery deny T A`, `context A exclude P`. Context also covers tool sharing and cache settings. |
+| `conversation`, `model`, `resources`, `compaction` | Change one field in the corresponding group. Examples: `settings A direct off`, `settings A thinking low`, `settings A output 3000`, `settings A compactThreshold 40`. Use `inherit` instead of a value to reset the field. |
+| `files` | `files A read` or `files A off`. File limits are resource settings. They do not grant access. |
+| `session`, `defaults` | `settings session members 4` or `settings default output 3000`. Default settings affect participants that inherit them. Neither permission includes instructions. |
+| `compact`, `clear-memory`, `disconnect` | `compact A`, `clear-memory A`, `disconnect`. Compaction and memory deletion affect both public and private memory. |
+
+**Check the effects before you delegate.** Main can perform permitted operations without further confirmation. Adding or replacing a model can send data to a new provider. List changes clear session memory. A replacement keeps the slot settings and restrictions but not file access. Only the operator can review drafts or abandon interrupted runs.
+
+`/reload` and restart restore the same grants, list, names, publication rules, pause state, delivery and context settings. Pending drafts are not restored. If a model is unavailable, all participants stay disconnected and management is off. **Reset permissions**, `/participants management off` and disconnect revoke management access. They do not reverse previous changes.
+
+Older saved grants and `/participants management on` permit only inspection, publication, delivery, context filters and disconnect. To extend a **filters only** grant to tool sharing and caching, turn **Modify context settings** off and on.
 
 ### Private consultation
 
@@ -378,13 +424,24 @@ commands:
 /repeat <1-200> [--notify] [--compact-every N] <prompt>
 /repeat <text containing exactly one integer>
 /repeat-then-notify <1-200> [--compact-every N] <prompt>
-/repeat-cycle <previous-prompts> <cycles> [--notify] [--compact-every N]
+/repeat-cycle <operator-prompts> <cycles> [--notify] [--compact-every N] [--yes]
+/repeat-resume [--yes]
+/repeat-restart [--yes]
 /repeat-then-notify <text containing exactly one integer>
 /traverse-issue-tree <1-200> [root objective]
 /traverse-resume [1-200]
 /repeat-cancel
 /repeat-status
 ```
+
+**Repeat an operator sequence.** `/repeat-cycle 5 1` selects the last five direct operator text prompts on the current branch, in their original order. Identical prompts count separately. Commands, images, automatic replays, scheduled submissions and participant publications do not count. Pi cannot identify the source of older messages. Only prompts recorded with this version are eligible. The extension stores the original input and the selected sequence in the local session file.
+
+Review the numbered prompts. Select a row to read or edit the full prompt for this cycle only. Select **Start** or **Cancel**. A new cycle replaces the previous saved cycle. Use `/repeat-status` to review the sequence and completed count. Each prompt counts as one execution. The maximum is 200 executions.
+
+- `/repeat-resume` continues an interrupted cycle at the first prompt without a completion record. Check the chat first. An interrupted prompt can have effects even if Pi did not record completion. Reopening a chat does not start a cycle.
+- `/repeat-restart` starts the last saved sequence from the beginning with the same prompts, cycle count and options, even after new input or a restart. It does not select recent prompts again.
+- `/repeat-cancel` stops the active cycle. You can restart a cancelled or completed cycle, but you cannot resume it.
+- `--yes` skips review, including the warning about replacing an active run. Use it only if you know the sequence.
 
 **Participants during `/repeat`.** After each completed iteration, including the last, eligible participants can respond. They receive the original prompt without the repeat instructions. The usual delivery, context, timeout and publication rules apply. Each iteration starts a separate cycle. Pi waits for participant requests to finish before the next iteration. It does not wait for draft approval. Published replies, including approved drafts, can start extra Main turns. These turns do not count as repeat iterations.
 
@@ -396,7 +453,7 @@ This applies to `/repeat` with or without `--notify`. It does not apply to `/rep
 - **--compact-every** → **No scheduled compaction**, a preset or **Custom interval**. Each preset shows the number of compactions. Pi compacts only between iterations. For one iteration, select **--compact-every** to increase the count first.
 - **Insert command** to put the settings in the editor. For example: `/repeat 20 --notify --compact-every 5`. You can also type the flags in either order before the prompt.
 
-For a repeat, enter the prompt when Pi asks for it. For a cycle, Pi uses the previous prompts. Check the complete command in the editor. Press Enter to start. Esc in a submenu returns to **Repeat options**. Esc in **Repeat options** cancels setup. To select an interval directly in the editor, type the count and a space (both counts for a cycle), use ↑ or ↓ and press Tab. You can also continue typing your prompt without selecting anything.
+For a repeat, enter the prompt when Pi asks for it. For a cycle, Pi selects recent operator prompts. Check the complete command in the editor. Press Enter to review the cycle or start the repeat. Esc in a submenu returns to **Repeat options**. Esc in **Repeat options** cancels setup. To select an interval directly in the editor, type the count and a space (both counts for a cycle), use ↑ or ↓ and press Tab. You can also continue typing your prompt without selecting anything.
 
 Use `--compact-every N` (1–200) to compact the session after each group of N completed iterations. For example, `/repeat-then-notify 20 --compact-every 5 Continue implementation` compacts after iterations 5, 10 and 15. Use `1` to compact after each iteration except the last. `/repeat-cycle` counts each replayed prompt, not each group. Tool calls and context follow-ups do not count. Without the option, Pi's usual compaction settings apply.
 

@@ -32,7 +32,7 @@ for (const [pkg, files] of [
 const { loadExtensions } = await import(pathToFileURL(resolve(pi, 'dist/core/extensions/loader.js')));
 const paths = json('bundle/package.json').pi.extensions.map(file => resolve('bundle', file));
 const { extensions, errors } = await loadExtensions(paths, process.cwd());
-if (errors.length || extensions.length !== 15 || new Set(paths).size !== 15) {
-  throw Error(`Expected 15 extensions. Loaded ${extensions.length}. ${JSON.stringify(errors)}`);
+if (errors.length || extensions.length !== 16 || new Set(paths).size !== 16) {
+  throw Error(`Expected 16 extensions. Loaded ${extensions.length}. ${JSON.stringify(errors)}`);
 }
 console.log(`Loaded ${extensions.length} Narada extensions.`);

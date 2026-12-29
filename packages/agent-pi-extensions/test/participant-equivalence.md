@@ -9,6 +9,8 @@ node test/participant-routing-conpty.mjs "$PI_CLI" ../../node_modules/.pnpm --eq
 node test/participant-routing-conpty.mjs "$PI_CLI" ../../node_modules/.pnpm --participants
 ```
 
+The `cycle`, `review-cycle` and `origin-cycle` cases test an explicit source-dependent selection. Direct input is eligible for `/repeat-cycle 1 1 --yes`. A side publication is not. For the publication run, the expected replay message is the operator message from request 1. The test checks the entire request, including the same substitution in later history. All other Main messages must match.
+
 For local mock runs only, set `PI_PAIR_EVIDENCE` to a private directory outside the repository to save the complete requests. Each pair prints a unique directory with `typed.json` and `publication.json`. Each file contains the case name and all actual Main and side requests in arrival order, including any rejected request. These files can contain local paths and conversation text. Delete them when the investigation ends.
 
 Set `PI_PAIR_CASES` to a comma-separated list to select cases. Set `PI_PAIR_SEED` to reproduce a generated sequence. The mock provider records complete parsed bodies and replays responses except for the origin action described below. It rejects a changed or extra request before sending a response. After the session drains, the test checks for missing requests. It compares Main and side calls separately. See `participant-equivalence.test.mjs` for negative controls.

@@ -9,7 +9,7 @@ const toggle = ['off', 'on'];
 type Field = { group: string; label: string; initial: string | number; global?: boolean;
   choices?: string[]; min?: number; max?: number; caption?: string; description?: string; warning?: string };
 export const autoReplyWarning = 'Posts can start a paid Main turn or steer a running turn. If any eligible participant enables extra rounds, the next Main reply can start another side round, independent of the sender. Additional rounds can incur charges.';
-const fields = {
+export const fields = {
   trigger: { group: conversation, label: 'Main auto-reply', initial: 'off', choices: toggle,
     caption: 'Allow more side rounds after Main replies. Off does not block posts.', warning: autoReplyWarning },
   followUps: { group: conversation, label: 'Auto-reply limit per exchange', initial: 1, global: true, min: 1, max: 99,
@@ -306,13 +306,21 @@ export async function editSettings(ui: ExtensionContext['ui'], defaults: Overrid
   return next;
 }
 
+export function fieldOptions(key: Exclude<Key, 'instructions'>, limits?: ReturnType<typeof modelLimits>) {
+  const field: Field = fields[key];
+  const unsupported = limits && ((key === 'reasoningBudget' && !limits.split) || (key === 'thinking' && !limits.thinking) || (key === 'output' && !limits.supportsOutput));
+  const codexCache = key === 'cache' && limits?.codex;
+  const choices = unsupported ? [] : codexCache ? ['provider default', 'none'] : field.choices ?? ['Edit'];
+  const min = key === 'output' && limits ? limits.minimum : field.min ?? 0;
+  const max = key === 'output' && limits ? Math.min(field.max!, limits.maximum) : field.max;
+  return { choices, min, max, unsupported, codexCache };
+}
+
 export async function editField(ui: ExtensionContext['ui'], key: Exclude<Key, 'instructions'>, defaults: Overrides, path: string, override?: Overrides, limits?: ReturnType<typeof modelLimits>) {
   const field: Field = fields[key], local = override ?? defaults, values = effective(defaults, override);
   const reset = override ? 'Inherit default' : 'Use built-in value';
   const title = [field.label, field.description].filter(Boolean).join('\n');
-  const unsupported = limits && ((key === 'reasoningBudget' && !limits.split) || (key === 'thinking' && !limits.thinking) || (key === 'output' && !limits.supportsOutput));
-  const codexCache = key === 'cache' && limits?.codex;
-  const choices = unsupported ? [] : codexCache ? ['provider default', 'none'] : field.choices ?? ['Edit'];
+  const { choices, min, max, unsupported, codexCache } = fieldOptions(key, limits);
   const hint = unsupported ? 'This model does not support this override.' : codexCache ? 'Codex uses the same cache key policy for short, long and provider default.' : '';
   const labels = choices.map(choiceLabel);
   const current = !Object.hasOwn(local, key) ? reset : labels[choices.indexOf(String(values[key]))];
@@ -325,8 +333,6 @@ export async function editField(ui: ExtensionContext['ui'], key: Exclude<Key, 'i
   const next = { ...local };
   if (selected === reset) delete next[key];
   else {
-    const min = key === 'output' && limits ? limits.minimum : field.min ?? 0;
-    const max = key === 'output' && limits ? Math.min(field.max!, limits.maximum) : field.max;
     const text = selected === 'Edit' ? await ui.input(`${path} › ${field.label} (${min}–${max})`, String(values[key])) : choices[labels.indexOf(selected)];
     if (text === undefined || !text.trim()) return;
     const value = typeof field.initial === 'number' ? (/^\d+$/.test(text.trim()) ? Number(text) : NaN) : text.trim();

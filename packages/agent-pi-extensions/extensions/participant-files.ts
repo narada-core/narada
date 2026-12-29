@@ -64,11 +64,11 @@ export function participantFiles(pi: ExtensionAPI, ctx: ExtensionContext, curren
     unavailable,
     revoke(actor: string) { revoke(actor); changed(); },
     close() { for (const actor of grants.keys()) revoke(actor); },
-    async grant(actor: string, name: string, ui: ExtensionContext['ui']) {
+    async grant(actor: string, name: string, ui: ExtensionContext['ui'], delegated = false) {
       const reason = unavailable();
       if (reason) throw Error(`${reason}. Activate Pi’s built-in read tool first.`);
       if (grants.has(actor)) return true;
-      if (!await confirmOption(ui, `Allow ${name} to read local text files?`,
+      if (!delegated && !await confirmOption(ui, `Allow ${name} to read local text files?`,
         `This provider can read text files for public requests and /dm. ${publicReadNotice} It can read secrets and files outside ${ctx.cwd} with your account permissions. Pi does not run extension permission checks. Public and private sessions remember file contents separately. The participant can quote public files later in Main. Revocation clears both sessions. The provider can cache file contents from public requests.\n\nThis participant keeps access after /reload, list changes and machine restarts when you reopen this session. Turn access off, remove this participant or disconnect to revoke permission.`)) return false;
       if (!current()) return false;
       const reasonAfterConfirm = unavailable();

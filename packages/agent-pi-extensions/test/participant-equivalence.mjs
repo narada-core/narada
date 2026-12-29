@@ -135,7 +135,14 @@ export function comparison() {
     }
     if (main && replay) {
       try {
-        if (approvedActions.has(scenario) && (index === 2 || index === 3)) {
+        if (scenario.endsWith('cycle') && index >= 2) {
+          // Only the typed reference submitted the side text directly. The publication
+          // run must instead replay the original operator input, with identical history.
+          const expected = structuredClone(tape[index].request);
+          expected.messages[tape[2].request.messages.length - 1] = tape[0].request.messages.at(-1);
+          assert.deepEqual(request, expected, `${scenario}: replay only direct operator input`);
+          payload = tape[index].payload;
+        } else if (approvedActions.has(scenario) && (index === 2 || index === 3)) {
           assert.deepEqual(request, approvedRequest(tape[index].request, scenario), `${scenario}: Main request ${index + 1}`);
           console.log(`TRACE ${scenario}: Main request ${index + 1} differs only by authorized effects of ${managementCommands().join(', ')}`);
           payload = tape[index].payload;
@@ -434,7 +441,7 @@ export function comparison() {
           }
           if (name.endsWith('cycle')) {
             const previous = index;
-            send('/repeat-cycle 1 1\r');
+            send('/repeat-cycle 1 1 --yes\r');
             await until(() => index > previous, 'replay');
             await waitFor(`Main reply ${index}`);
             await drain('replay');

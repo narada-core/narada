@@ -1,6 +1,7 @@
 import { buildSessionContext, DEFAULT_COMPACTION_SETTINGS, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { checkpoint, eligible, latest, operatorEntry, position, preview, savePlan, selectPrompts, type Plan, type Snapshot } from './repeat-cycle.js';
 
 // Identity follows the actual dispatch across Pi's async preflight. No tag
 // goes into the prompt, history, or provider body.
@@ -128,12 +129,15 @@ export const validRepeatCount = (total: number) => Number.isSafeInteger(total) &
 export function parseRepeatCycleInvocation(args: string) {
 	const match = /^(\d+)\s+(\d+)(?:\s+([\s\S]+))?$/.exec(args.trim());
 	if (!match) return null;
-	const option = repeatOptions(match[3] ?? "");
+	const flags = match[3]?.split(/\s+/) ?? [];
+	const yes = flags.indexOf('--yes');
+	if (yes !== -1) flags.splice(yes, 1);
+	const option = repeatOptions(flags.join(' '));
 	if (!option || option.rest) return null;
 	const { rest, ...settings } = option;
 	const count = Number(match[1]), cycles = Number(match[2]);
 	const total = count * cycles;
-	return count >= 1 && cycles >= 1 && validRepeatCount(total) ? { count, total, ...settings } : null;
+	return count >= 1 && cycles >= 1 && validRepeatCount(total) ? { count, total, ...settings, ...(yes !== -1 ? { yes: true } : {}) } : null;
 }
 
 function compactChoices(total: number) {
@@ -433,13 +437,27 @@ export default function (pi: ExtensionAPI) {
 	let inboxPollController: AbortController | undefined;
 	let notifyOnAgentEnd = false;
 	const recentPrompts: string[] = [];
-	let cycle: string[] | undefined;
+	let pendingInputs = new WeakMap<object, string>();
+	function remember(text: string) {
+		pi.appendEntry(operatorEntry, text);
+		recentPrompts.push(text);
+		if (recentPrompts.length > MAX_ITERATIONS) recentPrompts.shift();
+	}
+	function receiptOf(event: object) {
+		return 'submissionReceipt' in event && event.submissionReceipt && typeof event.submissionReceipt === 'object' ? event.submissionReceipt : undefined;
+	}
+	let automaticCompact = false;
+	pi.events?.on?.('narada:threshold-main', active => { automaticCompact = active === true; });
+	let cycle: Snapshot | undefined;
+	let wake: NodeJS.Timeout | undefined;
+	function clearWake() { clearTimeout(wake); wake = undefined; }
 	let cycleWaitingForThreshold = false;
 	let compactEvery = 0;
 	let compactDue = false;
 	let compacting: symbol | undefined;
 
 	function resetCompaction() {
+		clearWake();
 		compactEvery = 0;
 		compactDue = false;
 		compacting = undefined;
@@ -455,11 +473,21 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.setStatus('queued-compact', 'Compaction queued');
 			return { action: 'handled' };
 		}
-		if (event.text.trim() && !event.text.trimStart().startsWith("/") && !event.images?.length) {
-			recentPrompts.push(event.text);
-			if (recentPrompts.length > MAX_ITERATIONS) recentPrompts.shift();
+		if (event.source === 'interactive' && eligible(event.text) && !event.images?.length) {
+			// On the patched runtime a withdrawn or intercepted prompt never starts.
+			const receipt = receiptOf(event);
+			if (receipt) pendingInputs.set(receipt, event.text);
+			else remember(event.text);
 		}
 		return undefined;
+	});
+
+	pi.on('message_start', event => {
+		const receipt = receiptOf(event);
+		if (!receipt || event.message.role !== 'user') return;
+		const text = pendingInputs.get(receipt);
+		pendingInputs.delete(receipt);
+		if (text) remember(text);
 	});
 
 	function persist(): void {
@@ -469,6 +497,11 @@ export default function (pi: ExtensionAPI) {
 	function updateStatus(ctx: ExtensionContext): void {
 		if (!state.active) {
 			ctx.ui.setStatus("repeat-turns", undefined);
+			return;
+		}
+		if (cycle) {
+			const phase = compacting ? 'Compacting' : iterationStarted || awaitingAgentStart ? 'Running' : 'Waiting';
+			ctx.ui.setStatus('repeat-turns', `${position(cycle, cycle.completed)} · ${phase}`);
 			return;
 		}
 		const completed = state.nextIteration - 1;
@@ -489,6 +522,7 @@ export default function (pi: ExtensionAPI) {
 
 	function finish(ctx: ExtensionContext, reason: string, outcome: "finished" | "aborted" | "failed" = reason === "cancelled" ? "aborted" : "finished"): void {
 		resetCompaction();
+		if (cycle && !cycle.closed && (outcome === 'finished' || reason === 'cancelled')) checkpoint(pi, cycle, cycle.completed, true);
 		const notifyOnFinish = consumeFinishNotification();
 		inboxPollController?.abort();
 		inboxPollController = undefined;
@@ -546,11 +580,13 @@ export default function (pi: ExtensionAPI) {
 			if (!ctx.isIdle()) return;
 			compactDue = false;
 			const ticket = compacting = Symbol();
+			updateStatus(ctx);
 			const done = (error?: Error) => {
 				if (ticket !== compacting || disposed || !state.active) return;
 				compacting = undefined;
 				if (error && !skippedCompaction(error)) finish(ctx, `compaction failed: ${error.message}`, "failed");
 				else if (ctx.isIdle()) void dispatchNext(ctx);
+				else void afterSettlement(ctx);
 			};
 			// Return from agent_settled before Pi finishes its abort/idle handshake.
 			try {
@@ -637,7 +673,7 @@ export default function (pi: ExtensionAPI) {
 		lastAssistantStopReason = "";
 		try {
 			const dispatch: RepeatDispatch = {
-				message: cycle?.[(iteration - 1) % cycle.length] ?? message,
+				message: cycle ? cycle.prompts[(iteration - 1) % cycle.prompts.length] : message,
 				prompt: shareRepeat ? state.prompt : undefined,
 				current: () => participantDispatch === dispatch && awaitingAgentStart && !isStale(),
 				owns: () => ownership.getStore() === dispatch,
@@ -659,7 +695,8 @@ export default function (pi: ExtensionAPI) {
 			awaitingAgentStart = false;
 			iterationStarted = false;
 			persist();
-			ctx.ui.notify(`Repeat dispatch failed without consuming iteration ${iteration}: ${String(error)}`, "error");
+			if (cycle) finish(ctx, `dispatch failed before iteration ${iteration}: ${String(error)}`, 'failed');
+			else ctx.ui.notify(`Repeat dispatch failed without consuming iteration ${iteration}: ${String(error)}`, "error");
 		} finally {
 			dispatching = false;
 			if (!disposed && runtime === runtimeGeneration && generation !== state.generation && state.active && ctx.isIdle()) void dispatchNext(ctx);
@@ -688,6 +725,8 @@ export default function (pi: ExtensionAPI) {
 		dispatching = false;
 		state = emptyState();
 		recentPrompts.length = 0;
+		pendingInputs = new WeakMap();
+		automaticCompact = false;
 		cycle = undefined;
 		lastAssistantRequestedStop = false;
 		lastAssistantStopReason = "";
@@ -699,6 +738,7 @@ export default function (pi: ExtensionAPI) {
 			const restored = restoredState(entry.data);
 			if (restored) state = restored;
 		}
+		cycle = latest(ctx);
 		if (state.active) {
 			state.active = false;
 			state.stopRequested = false;
@@ -707,7 +747,16 @@ export default function (pi: ExtensionAPI) {
 			persist();
 			ctx.ui.notify(state.mode === "traverse" ? "Interrupted traversal recovered as resumable." : "Interrupted repeat recovered as stopped.", "warning");
 		}
+		if (cycle && !cycle.closed) ctx.ui.notify(`Interrupted cycle: ${cycle.completed}/${cycle.total} completed. Check the chat before /repeat-resume.`, 'warning');
+		cycle = undefined;
 		updateStatus(ctx);
+	});
+
+	pi.on("session_tree", (_, ctx) => {
+		pendingInputs = new WeakMap();
+		if (state.active && cycle) finish(ctx, 'session branch changed', 'aborted');
+		if (!state.active) runtimeGeneration++;
+		cycle = undefined;
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -725,8 +774,16 @@ export default function (pi: ExtensionAPI) {
 		iterationProducedAssistant = false;
 	});
 
-	pi.on("session_compact", async () => {
-		// Canonical traversal state is graph-resident; the next turn rereads the Site frontier.
+	pi.on('session_before_compact', (_, ctx) => {
+		if (state.active && cycle) ctx.ui.setStatus('repeat-turns', `${position(cycle, cycle.completed)} · Compacting`);
+	});
+	pi.on('session_compact', (_, ctx) => {
+		if (state.active && cycle) updateStatus(ctx);
+	});
+	pi.on('session_compact_failed', (event, ctx) => {
+		// Explicit compaction has its own completion callbacks. Do not race them.
+		if (!state.active || !cycle || compacting || event.willRetry || (event.reason === 'manual' && !automaticCompact)) return;
+		finish(ctx, `compaction failed: ${event.errorMessage ?? 'cancelled'}. Check the chat before /repeat-resume.`, 'failed');
 	});
 
 	// Pi drains submissions made during settlement before it starts the next
@@ -807,6 +864,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_settled", async (event, ctx) => {
 		if (interveningRun) { interveningRun = false; return; }
+		clearWake();
 		// Wait before compaction, stop handling or dispatch, regardless of hook order.
 		const dispatch = participantDispatch;
 		participantDispatch = undefined;
@@ -848,13 +906,20 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	async function afterSettlement(ctx: ExtensionContext): Promise<void> {
-		// Pi defers prompts issued inside agent_settled and loses the async
-		// dispatch context. A busy session will call us at its next settlement.
-		if (ctx.mode !== 'tui') return dispatchNext(ctx);
+		// A later settlement hook can start automatic compaction. It makes Pi busy
+		// without emitting another agent_settled when compaction ends.
+		if (ctx.mode !== 'tui' && ctx.isIdle()) return dispatchNext(ctx);
 		const runtime = runtimeGeneration, generation = state.generation;
-		setImmediate(() => {
-			if (!disposed && runtime === runtimeGeneration && generation === state.generation && ctx.isIdle()) void dispatchNext(ctx);
-		});
+		clearWake();
+		const attempt = () => {
+			if (disposed || runtime !== runtimeGeneration || generation !== state.generation || !state.active || cycleWaitingForThreshold) return;
+			if (ctx.isIdle()) { clearWake(); void dispatchNext(ctx); return; }
+			if (!wake) {
+				wake = setTimeout(() => { wake = undefined; attempt(); }, 250);
+				wake.unref();
+			}
+		};
+		setImmediate(attempt);
 	}
 
 	async function settleRepeat(event: object, ctx: ExtensionContext, compactHandled: boolean) {
@@ -878,6 +943,12 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		iterationProducedAssistant = false;
+		if (cycle) {
+			checkpoint(pi, cycle, state.nextIteration - 1, state.stopRequested || lastAssistantRequestedStop);
+			updateStatus(ctx);
+			if (state.stopRequested) return finish(ctx, 'cancelled');
+			if (cycle.closed && !lastAssistantRequestedStop) return finish(ctx, 'completed');
+		}
 		if (lastAssistantRequestedStop) {
 			const reason = lastAssistantStopReason || `agent emitted ${STOP_MARKER}`;
 			finish(ctx, reason);
@@ -906,6 +977,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(`Repeat count must be between 1 and ${MAX_ITERATIONS}.`, "warning");
 			return;
 		}
+		if (state.active && cycle) return ctx.ui.notify('Use /repeat-cancel before replacing the active cycle.', 'warning');
 		const generation = supersedeActiveRun(ctx);
 		compactEvery = invocation.compactEvery ?? 0;
 		shareRepeat = commandName === 'repeat';
@@ -935,37 +1007,51 @@ export default function (pi: ExtensionAPI) {
 		handler: (args, ctx) => startRepeat(args, ctx, false, "repeat"),
 	});
 
+	async function launch(ctx: ExtensionContext, plan: Plan, action: 'Start' | 'Resume' | 'Restart', completed: number, yes: boolean) {
+		const runtime = runtimeGeneration, generationBefore = state.generation;
+		if (!yes && !await preview(ctx, plan, action, completed, state.active)) return;
+		if (disposed || runtime !== runtimeGeneration || generationBefore !== state.generation) return;
+		const generation = supersedeActiveRun(ctx);
+		cycle = savePlan(pi, plan, completed);
+		compactEvery = cycle.compactEvery;
+		state = { ...emptyState(), active: true, mode: 'repeat', prompt: cycle.prompts[0], total: cycle.total,
+			nextIteration: completed + 1, notifyOnFinish: cycle.notify, generation };
+		persist();
+		updateStatus(ctx);
+		if (ctx.isIdle()) await dispatchNext(ctx);
+		else { ctx.ui.notify('Cycle queued. It will start when Pi is idle.', 'info'); await afterSettlement(ctx); }
+	}
+
+	for (const action of ['Resume', 'Restart'] as const) {
+		pi.registerCommand(`repeat-${action.toLowerCase()}`, {
+			description: `${action} the last saved cycle. Use --yes to skip review.`,
+			handler: async (args, ctx) => {
+				if (args.trim() && args.trim() !== '--yes') return ctx.ui.notify('Only --yes is supported.', 'warning');
+				const saved = latest(ctx);
+				if (!saved) return ctx.ui.notify('No saved cycle on this branch.', 'warning');
+				if (action === 'Resume' && (saved.closed || saved.completed >= saved.total || state.active)) return ctx.ui.notify('Resume requires an interrupted cycle and no active run.', 'warning');
+				await launch(ctx, saved, action, action === 'Resume' ? saved.completed : 0, args.trim() === '--yes');
+			},
+		});
+	}
+
 	pi.registerCommand("repeat-cycle", {
-		description: "Replay recent prompts. Run without arguments to set cycles, notification and compaction.",
+		description: "Review and replay recent operator prompts. Use --yes to skip review.",
 		getArgumentCompletions: prefix => repeatCompletions(prefix, true),
 		handler: async (args, ctx) => {
 			if (!args.trim() && ctx.hasUI && ctx.mode === 'tui') return prepareRepeat(ctx, 'repeat-cycle');
 			const invocation = parseRepeatCycleInvocation(args);
 			if (!invocation) {
-				ctx.ui.notify(`Usage: /repeat-cycle <previous-prompts> <cycles> [--notify] [--compact-every N] (maximum ${MAX_ITERATIONS} total runs). Example: /repeat-cycle 3 5`, "info");
+				ctx.ui.notify(`Usage: /repeat-cycle <operator-prompts> <cycles> [--notify] [--compact-every N] [--yes] (maximum ${MAX_ITERATIONS} total runs). Example: /repeat-cycle 3 5`, "info");
 				return;
 			}
 			const { count, total } = invocation;
-			const branch = ctx.sessionManager?.getBranch();
-			const prompts = branch ? branch.flatMap(entry => {
-				if (entry.type !== "message" || entry.message.role !== "user") return [];
-				const content = entry.message.content;
-				if (typeof content !== "string" && content.some(block => block.type !== "text")) return [];
-				const text = typeof content === "string" ? content : content.map(block => block.type === "text" ? block.text : "").join("\n");
-				return text.trim() && !text.trimStart().startsWith("/") ? [text] : [];
-			}) : recentPrompts;
+			const prompts = selectPrompts(ctx, recentPrompts, count);
 			if (count > prompts.length) {
-				ctx.ui.notify(`Only ${prompts.length} eligible text prompts in this session branch.`, "warning");
+				ctx.ui.notify(`Only ${prompts.length} verified operator prompts on this branch. Older messages without source information are excluded.`, 'warning');
 				return;
 			}
-			const generation = supersedeActiveRun(ctx);
-			compactEvery = invocation.compactEvery ?? 0;
-			cycle = prompts.slice(-count);
-			state = { ...emptyState(), active: true, mode: "repeat", prompt: cycle[0]!, total, notifyOnFinish: !!invocation.notifyOnFinish, generation };
-			persist();
-			updateStatus(ctx);
-			if (ctx.isIdle()) await dispatchNext(ctx);
-			else ctx.ui.notify("Cycle queued. It will start when Pi settles.", "info");
+			await launch(ctx, { prompts, total, compactEvery: invocation.compactEvery ?? 0, notify: !!invocation.notifyOnFinish }, 'Start', 0, !!invocation.yes);
 		},
 	});
 
@@ -983,6 +1069,7 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify("Usage: /traverse-issue-tree <1-200> [root objective]", "warning");
 				return;
 			}
+			if (state.active && cycle) return ctx.ui.notify('Use /repeat-cancel before replacing the active cycle.', 'warning');
 			const inboxCursor = state.inboxCursor;
 			const generation = supersedeActiveRun(ctx);
 			const total = Number(match[1]);
@@ -1029,6 +1116,7 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify("Usage: /traverse-resume [1-200]", "warning");
 				return;
 			}
+			if (state.active && cycle) return ctx.ui.notify('Use /repeat-cancel before replacing the active cycle.', 'warning');
 			supersedeActiveRun(ctx);
 			if (state.mode !== "traverse" || (!state.objective && !state.latestTraversalState)) {
 				ctx.ui.notify("No resumable traversal is recorded in this session branch.", "warning");
@@ -1059,7 +1147,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			state.stopRequested = true;
 			persist();
-			if (compacting || ctx.isIdle()) finish(ctx, "cancelled");
+			if (compacting || ctx.isIdle() || (cycle && !iterationStarted && !awaitingAgentStart)) finish(ctx, "cancelled");
 			else ctx.ui.notify("Cancellation requested.", "info");
 		},
 	});
@@ -1068,10 +1156,17 @@ export default function (pi: ExtensionAPI) {
 		description: "Show repeat or traversal status",
 		handler: async (_args, ctx) => {
 			if (!state.active) {
+				const saved = latest(ctx);
+				if (saved && state.mode !== 'traverse') {
+					ctx.ui.notify(saved.closed ? 'Cycle stopped. Use /repeat-restart.' : 'Interrupted cycle. Use /repeat-resume or /repeat-restart.', 'info');
+					await preview(ctx, saved, 'Status', saved.completed, false);
+					return;
+				}
 				const resumable = state.mode === "traverse" && (state.objective || state.latestTraversalState);
 				ctx.ui.notify(resumable ? `Traversal resumable${state.activeLeaf ? ` at ${state.activeLeaf}` : ""}.` : "No run is active.", "info");
 				return;
 			}
+			if (cycle) { await preview(ctx, cycle, 'Status', cycle.completed, false); return; }
 			ctx.ui.notify(
 				`${state.mode} active: ${state.nextIteration - 1}/${state.total} dispatched${compactEvery ? `; compact every ${compactEvery}${compacting ? " (compacting)" : ""}` : ""}${state.activeLeaf ? `; leaf ${state.activeLeaf}` : ""}.`,
 				"info",

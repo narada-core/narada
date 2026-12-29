@@ -6,7 +6,7 @@ mkdir -p "$home/releases"
 home=$(cd "$home" && pwd)
 select_release() {
   local name=$1
-  [[ $name =~ ^1\.11\.0-narada\.2-[a-zA-Z0-9]+$ && -f "$home/releases/$name/verified" ]] || {
+  [[ $name =~ ^1\.11\.0-narada\.[23]-[a-zA-Z0-9]+$ && -f "$home/releases/$name/verified" ]] || {
     echo "No verified release: $name" >&2; exit 1;
   }
   printf '%s\n' "$name" > "$home/current.$$"
@@ -19,7 +19,7 @@ case ${1:-} in
     [[ -f "$src/distribution/build.mjs" ]] || { echo 'Run install from the extracted package.' >&2; exit 1; }
     for tool in node npm curl sha256sum tar patch; do command -v "$tool" >/dev/null || { echo "Missing: $tool" >&2; exit 1; }; done
     node -e 'const [major,minor]=process.versions.node.split(".").map(Number); if (major<22 || major===22 && minor<19) throw Error("Use Node.js 22.19 or later")'
-    release=$(mktemp -d "$home/releases/1.11.0-narada.2-XXXXXXXX")
+    release=$(mktemp -d "$home/releases/1.11.0-narada.3-XXXXXXXX")
     trap 'if [[ ! -f "$release/verified" ]]; then rm -rf "$release"; fi' EXIT
     cd "$release"
     mkdir source bundle

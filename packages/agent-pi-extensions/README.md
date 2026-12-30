@@ -15,7 +15,7 @@ bash distribution/narada-pi install
 "$HOME/.narada-pi/bin/narada-pi"
 ```
 
-The installer downloads the Pi v1.11.0 source from GitHub, verifies its SHA-256 digest, applies the three patches and builds the changed runtime modules against locked npm dependencies. It loads all 16 extensions and runs the SDK checks before it selects the release. The build is for runtime use, not a replacement SDK for development. No Narada checkout, Marici project or MCP installation is necessary.
+The installer downloads the Pi v1.11.0 source from GitHub, verifies its SHA-256 digest, applies the four patches and builds the changed runtime modules against locked npm dependencies. It loads all 16 extensions and runs the SDK checks before it selects the release. The build is for runtime use, not a replacement SDK for development. No Narada checkout, Marici project or MCP installation is necessary.
 
 The launcher uses the standard Pi profile but disables automatic extension discovery. Only the 16 package extensions are requested. It does not replace `pi` or register a global package. Do not also install this package with `pi install` for this launcher. To use a separate profile, set `PI_CODING_AGENT_DIR` before launch. Use `/login` if necessary.
 
@@ -29,7 +29,7 @@ To upgrade, repeat the install command from a newer package. To list releases or
 Set `NARADA_PI_HOME` to an absolute path to change the installation directory. Use the same value for installation and launch. To make a transfer archive from this directory, run:
 
 ```bash
-tar -czf narada-pi-1.11.0-narada.3.tar.gz INSTALL.md README.md package.json distribution patches extensions communication test/participant-sdk-disposal.mjs
+tar -czf narada-pi-1.11.0-narada.4.tar.gz INSTALL.md README.md package.json distribution patches extensions communication test/participant-sdk-disposal.mjs test/participant-display.mjs
 ```
 
 ## Extensions only (existing Pi runtime)
@@ -79,6 +79,23 @@ Run `/scheduler` in an interactive chat. Select **Add scheduled prompt**. Enter 
 - **Daily**, **Weekly** and **Monthly** use local time (`HH:MM`). Pi skips a date or time that does not exist and uses the first occurrence of a repeated local time.
 - **Custom cron** accepts five numeric fields: minute, hour, day of month, month and weekday. Use `*`, lists, ranges and steps. Sunday is 0 or 7. For example, `0 9 * * 1-5` runs at 09:00 on weekdays. If you restrict both day fields without a wildcard, either can match.
 - For recurring prompts, select **Set number of runs** (1–10,000) or **Until paused**. A dispatch attempt counts as one run, even if Main does not complete it. Pi does not retry a failed attempt automatically.
+
+### Delegate schedule management
+
+In `/scheduler`, select **Main model permissions**. Each permission applies to this chat only. All six start off. Only the operator can change them. **Reset permissions** turns them all off but does not stop active schedules.
+
+| Permission | What Main can do with `manage_schedules` |
+|---|---|
+| View | List schedules and IDs. Inspect a schedule, including its full prompt. |
+| Create | Create a paused schedule. Recurring schedules require a run count or `unlimited`. |
+| Enable | Start a paused schedule from either author without resetting its run count. |
+| Disable | Pause future runs and cancel pending runs. A run in progress continues. |
+| Edit | Replace a paused schedule from either author. This sets a new run limit and clears missed runs. The schedule stays paused. |
+| Delete | Remove an unlocked schedule from either author, even if it is active. This removes pending and missed runs. |
+
+For proposals only, enable **Create**. Review **View prompt** before you select **Resume**. Without **View**, Main can use an ID from a creation result or an ID you supply. **Pause and lock** prevents Main from changing that schedule, including enabling or deleting it. **Unlock** leaves it paused. **Change history** records the last 100 changes and who made them.
+
+### Run status
 
 **Failed to start** means Pi rejected the send before Main started. Select **Retry failed start** and confirm to queue one manual retry. The retry does not use another scheduled run. Execution history keeps the failed attempt and records the retry separately. **Start unconfirmed** means the scheduler could not verify that Main started. Check the chat before you send the prompt again. A second submission can duplicate work. Pi does not offer a retry for an unconfirmed start. Future scheduled runs continue according to the schedule.
 
@@ -293,7 +310,7 @@ Older saved grants and `/participants management on` permit only inspection, pub
 3. Press Shift+Enter for a new line, Enter to send, or Esc to cancel. You can cancel a pending request. Cancellation cannot recall data already sent to the provider.
 4. Use ↑ and ↓ to scroll through the reply. Press Esc or Enter to close it. Use `/dm` again for a follow-up. The normal editor is public.
 
-Each participant has a separate private Pi session in memory. The selected provider can receive earlier questions, replies and private file results from that session. Pi can compact this history. The private session does not receive public messages or another participant’s private messages. Closing the editor does not clear the history. Disconnect, reload, participant list changes, file access revocation and lower file limits clear it. Blocking delivery from the operator or excluding the operator from context also clears it. Restrictions on Main, tools or other participants do not clear private memory. Private requests still ask the provider not to retain a cache. A private request waits for an active public request to that participant. The default time limit is 120 seconds. Pause stops private requests. Blocking operator delivery or excluding O also blocks private requests. Publication settings only control public posts.
+Each participant has a separate private Pi session in memory. The selected provider can receive earlier questions, replies and private file results from that session. Pi can compact this history. The private session does not receive public messages or another participant’s private messages. A private reply cannot confirm public delivery. Use `/participants status` to check the last public run. Closing the editor does not clear the history. Disconnect, reload, participant list changes, file access revocation and lower file limits clear it. Blocking delivery from the operator or excluding the operator from context also clears it. Restrictions on Main, tools or other participants do not clear private memory. Private requests still ask the provider not to retain a cache. A private request waits for an active public request to that participant. The default time limit is 120 seconds. Pause stops private requests. Blocking operator delivery or excluding O also blocks private requests. Publication settings only control public posts.
 
 The extension does not add private exchanges to Main, public participant requests, draft review, public compaction or the participant database. This is delivery isolation, not a security boundary against the provider, terminal capture, other extensions or software with process access.
 
@@ -301,7 +318,7 @@ The extension does not add private exchanges to Main, public participant request
 
 Address a participant by ID or model name, for example, `Luna, can you hear us?` Participants receive instructions to answer direct questions and acknowledgment requests from the operator or Main. They can remain silent in general discussion. A direct address selects a participant but does not force a reply. The default structured mode requires tool calls. Each reply must contain one action: `publish({text})` proposes a message under the current publication policy, or `silent({})` ends the turn without a post. Free text, mixed responses and invalid calls cannot create posts or drafts. Pi reports an invalid response as a failed run. Pi does not repeat the rejected text or change later turns. Only **retry once** adds a reminder and an extra call for the current turn. In plain text mode, nonempty text is a proposal and empty text means silence. Publication rules still apply. `/participants status` distinguishes silence, failure, held drafts and denied publication. Earlier runs without a recorded reason show `reason unknown`.
 
-Publication controls only side posts. Each participant can hold one draft by default. Review starts with the oldest draft. New proposals cannot replace pending drafts. A change of mode discards all pending drafts. The terminal shows a separate label, for example, `Published by [B] Deepseek-B`. Pi saves this label in the session history. Status updates cannot replace it. Usage details can appear between the label and the post. Pi sends only the post as a native user message to Main. The label is not part of the model context. For older sessions, the extension removes recognized participant labels from model context and summary inputs. It does not rewrite saved files or existing summaries. The `manage_participants` status result omits publication activity. Use `/participants status` to see that activity. Delivery controls the copies for each participant. Context controls which delivered messages enter each request. Inclusion and reset apply to new messages only.
+Publication controls only side posts. Each participant can hold one draft by default. Review starts with the oldest draft. New proposals cannot replace pending drafts. A change of mode discards all pending drafts. With the [participant display patch](patches/pi-participant-display.patch), the terminal shows each public reply in a block with a colored border and the participant ID and name. Each ID has a fixed color. Pi saves the author with the session entry, not in the message. The block stays intact when you reopen the session. Main receives only the reply as a native user message. Older runtimes and earlier posts use a separate author label. For older sessions, the extension removes recognized participant labels from model context and summary inputs. It does not rewrite saved files or existing summaries. The `manage_participants` status result omits publication activity. Use `/participants status` to see that activity. Delivery controls the copies for each participant. Context controls which delivered messages enter each request. Inclusion and reset apply to new messages only.
 
 When a side round is available, ask only Luna to answer. Start a text prompt with `Luna, `, `Luna: `, `@Luna ` or her slot, for example `@A `. Pi sends the question to that participant without starting Main. The question and any published reply are **public** in Main. Use `/dm` for a private question. Delivery, context, file access and publication rules still apply. You can put `Astra, stay silent.` before `Luna, respond` on the same line or on separate lines if Astra is the Main model. You can also use `Main, stay silent.` A mention elsewhere in a prompt does not select a speaker. If Main completes a normal turn without visible text, participants still receive the operator prompt. Prompts with images follow the normal Main route.
 
@@ -434,6 +451,21 @@ commands:
 /repeat-status
 ```
 
+**Create a sequence without chat history.**
+
+1. Run `/repeat-cycle` and select **Create sequence**. Enter a name. Pi saves the sequence in your user profile, not in the project.
+2. Select **Add prompt**. Enter one prompt and save it. Repeat this step for each prompt. A prompt can contain multiple lines. Do not enter a slash command.
+3. To change the order, select a numbered prompt and select **Move up** or **Move down**. You can also select **Edit** or **Remove**.
+4. Select **Continue to options**. Enter the number of cycles. The total number of prompts in all cycles must not exceed 200.
+5. Set the notification and compaction options. Select **Review sequence**. Select a prompt to review or edit its full text.
+6. Select **Start** below the prompts to run the sequence. To keep it without running it, select **Save and close** in the options or **Cancel** in the review.
+
+**Open a sequence in another chat.** Run `/repeat-cycle` → **Saved sequences**. Select a name and then **Review and run**. Select **Start** to run from the first prompt. Changes in the final review apply only to that run. Use **Edit a copy** to save a new version. **Delete** removes the sequence from the profile after confirmation. It does not remove previous runs from chat history.
+
+Pi saves each accepted prompt and each change to the sequence as plain text in `~/.pi/agent/repeat-sequences/` (or `repeat-sequences/` under `PI_CODING_AGENT_DIR`). Before you set the options, the draft uses one cycle. Do not enter secrets. All chats that use this profile can open the sequences. Pi does not start them automatically. Run progress stays on the chat branch. Use `/repeat-resume` there to continue an interrupted run.
+
+For example, enter `Review the changes` and `Fix the problems`. Set the number of cycles to `2`. Pi sends four prompts in this order: review, fix, review, fix.
+
 **Repeat an operator sequence.** `/repeat-cycle 5 1` selects the last five direct operator text prompts on the current branch, in their original order. Identical prompts count separately. Commands, images, automatic replays, scheduled submissions and participant publications do not count. Pi cannot identify the source of older messages. Only prompts recorded with this version are eligible. The extension stores the original input and the selected sequence in the local session file.
 
 Review the numbered prompts. Select a row to read or edit the full prompt for this cycle only. Select **Start** or **Cancel**. A new cycle replaces the previous saved cycle. Use `/repeat-status` to review the sequence and completed count. Each prompt counts as one execution. The maximum is 200 executions.
@@ -443,11 +475,11 @@ Review the numbered prompts. Select a row to read or edit the full prompt for th
 - `/repeat-cancel` stops the active cycle. You can restart a cancelled or completed cycle, but you cannot resume it.
 - `--yes` skips review, including the warning about replacing an active run. Use it only if you know the sequence.
 
-**Participants during `/repeat`.** After each completed iteration, including the last, eligible participants can respond. They receive the original prompt without the repeat instructions. The usual delivery, context, timeout and publication rules apply. Each iteration starts a separate cycle. Pi waits for participant requests to finish before the next iteration. It does not wait for draft approval. Published replies, including approved drafts, can start extra Main turns. These turns do not count as repeat iterations.
+**Participants during `/repeat` and `/repeat-cycle`.** After each completed iteration, including the last, eligible participants can respond. They receive the current prompt without the repeat instructions. This also applies when you resume or restart a saved sequence. Each participant request can incur a charge. The usual delivery, context, timeout and publication rules apply. Each iteration starts a separate cycle. Pi waits for participant requests to finish before the next iteration. It does not wait for draft approval. Published replies, including approved drafts, can start extra Main turns. These turns do not count as repeat iterations.
 
-This applies to `/repeat` with or without `--notify`. It does not apply to `/repeat-cycle`, `/repeat-then-notify` or traversal commands. `/repeat-cancel` stops the sequence after the current iteration. It does not cancel a participant request already in progress.
+This applies with or without `--notify`. It does not apply to `/repeat-then-notify` or traversal commands. `/repeat-cancel` stops the sequence after the current iteration. It does not cancel a participant request already in progress.
 
-**Select repeat options without typing flags.** Run `/repeat`, `/repeat-then-notify` or `/repeat-cycle` without arguments. Enter the count (for a cycle, enter the number of prompts and cycles). In **Repeat options**, select:
+**Select repeat options without typing flags.** Run `/repeat`, `/repeat-then-notify` or `/repeat-cycle` without arguments. For `/repeat-cycle`, select **Use recent prompts** to use chat history. Enter the count (for a cycle, enter the number of prompts and cycles). In **Repeat options**, select:
 
 - **--notify** → **On** or **Off**. On requests one terminal bell at the end. `/repeat-then-notify` starts with On. If you select Off, Pi inserts `/repeat` instead.
 - **--compact-every** → **No scheduled compaction**, a preset or **Custom interval**. Each preset shows the number of compactions. Pi compacts only between iterations. For one iteration, select **--compact-every** to increase the count first.

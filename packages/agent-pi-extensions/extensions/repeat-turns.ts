@@ -1,7 +1,9 @@
-import { buildSessionContext, DEFAULT_COMPACTION_SETTINGS, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { join } from 'node:path';
+import { newSequence, pickSequence, storeSequence, type Sequence } from './repeat-library.js';
+import { getAgentDir, buildSessionContext, DEFAULT_COMPACTION_SETTINGS, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { checkpoint, eligible, latest, operatorEntry, position, preview, savePlan, selectPrompts, type Plan, type Snapshot } from './repeat-cycle.js';
+import { checkpoint, composeSequence, eligible, latest, operatorEntry, position, preview, savePlan, selectPrompts, type Plan, type Snapshot } from './repeat-cycle.js';
 
 // Identity follows the actual dispatch across Pi's async preflight. No tag
 // goes into the prompt, history, or provider body.
@@ -187,7 +189,7 @@ async function insertRepeat(ctx: ExtensionContext, prefix: string, cycle: boolea
 	return true;
 }
 
-async function prepareRepeat(ctx: ExtensionContext, command: string) {
+async function prepareRepeat(ctx: ExtensionContext, command: string, library: string): Promise<Plan | undefined> {
 	const cycle = command === 'repeat-cycle';
 	const session = ctx.sessionManager.getSessionId();
 	const number = async (title: string, max: number) => {
@@ -198,21 +200,50 @@ async function prepareRepeat(ctx: ExtensionContext, command: string) {
 			ctx.ui.notify(`Enter a whole number from 1 to ${max}.`, 'warning');
 		}
 	};
-	let count = await number(cycle ? 'Number of recent prompts' : 'Number of iterations', MAX_ITERATIONS);
+	let entry: Sequence | undefined;
+	if (cycle) {
+		const source = await ctx.ui.select('Repeat cycle', ['Create sequence', 'Saved sequences', 'Use recent prompts', 'Cancel']);
+		if (source === 'Saved sequences') {
+			const saved = await pickSequence(ctx, library, MAX_ITERATIONS);
+			if (!saved) return;
+			if (saved.review) return saved.entry.plan;
+			entry = saved.entry;
+			storeSequence(library, entry);
+		} else if (source === 'Create sequence') {
+			entry = await newSequence(ctx);
+			if (!entry) return;
+		} else if (source !== 'Use recent prompts') return;
+	}
+	if (entry) {
+		const draft = entry;
+		const save = () => {
+			draft.plan.total = draft.plan.prompts.length;
+			draft.plan.compactEvery = 0;
+			storeSequence(library, draft);
+		};
+		if (!await composeSequence(ctx, MAX_ITERATIONS, draft.name, draft.plan.prompts, save)) return;
+	}
+	let count = entry?.plan.prompts.length ?? await number(cycle ? 'Number of recent prompts' : 'Number of iterations', MAX_ITERATIONS);
 	if (!count) return;
 	let cycles = cycle ? await number('Number of cycles', Math.floor(MAX_ITERATIONS / count)) : 1;
 	if (!cycles) return;
 	let total = count * cycles;
 	let interval = 0;
-	let notify = command === 'repeat-then-notify';
+	let notify = entry?.plan.notify ?? command === 'repeat-then-notify';
 	while (ctx.sessionManager.getSessionId() === session) {
+		if (entry) {
+			Object.assign(entry.plan, { total, compactEvery: interval, notify });
+			storeSequence(library, entry);
+		}
 		const bell = `--notify · ${notify ? 'On' : 'Off'} ›`;
 		const compact = total === 1 ? '--compact-every · Increase count to 2 or more ›' : `--compact-every · ${interval ? `Every ${interval} (${Math.floor((total - 1) / interval)} scheduled)` : 'Off'} ›`;
-		const done = 'Insert command';
-		const action = await ctx.ui.select(`Repeat options · ${total} iteration${total === 1 ? '' : 's'}`, [bell, compact, done]);
+		const done = entry ? 'Review sequence' : 'Insert command';
+		const action = await ctx.ui.select(`Repeat options · ${total} iteration${total === 1 ? '' : 's'}`, entry ? [done, bell, compact, 'Save and close'] : [bell, compact, done]);
+		if (action === 'Save and close') return;
 		if (!action) return;
 		if (action === done) {
 			if (ctx.sessionManager.getSessionId() !== session) return;
+			if (entry) return entry.plan;
 			const counts = cycle ? `${count} ${cycles}` : `${count}`;
 			const option = interval ? ` --compact-every ${interval}` : '';
 			const name = !notify && command === 'repeat-then-notify' ? 'repeat' : command;
@@ -242,6 +273,7 @@ async function prepareRepeat(ctx: ExtensionContext, command: string) {
 		if (choice === options[0]) interval = 0;
 		else interval = choices[labels.indexOf(choice)]?.n ?? await number('Compact every N iterations', total - 1) ?? interval;
 	}
+	return undefined;
 }
 
 function traversalBlocks(text: string): Map<string, string> {
@@ -417,7 +449,7 @@ function emitWindowsTerminalBell(ctx: ExtensionContext): void {
 	}
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat-sequences')) {
 	let state = emptyState();
 	let lastAssistantRequestedStop = false;
 	let lastAssistantStopReason = "";
@@ -672,9 +704,10 @@ export default function (pi: ExtensionAPI) {
 		lastAssistantRequestedStop = false;
 		lastAssistantStopReason = "";
 		try {
+			const step = cycle?.prompts[(iteration - 1) % cycle.prompts.length];
 			const dispatch: RepeatDispatch = {
-				message: cycle ? cycle.prompts[(iteration - 1) % cycle.prompts.length] : message,
-				prompt: shareRepeat ? state.prompt : undefined,
+				message: step ?? message,
+				prompt: shareRepeat ? (step ?? state.prompt) : undefined,
 				current: () => participantDispatch === dispatch && awaitingAgentStart && !isStale(),
 				owns: () => ownership.getStore() === dispatch,
 			};
@@ -960,7 +993,7 @@ export default function (pi: ExtensionAPI) {
 
 	async function startRepeat(args: string, ctx: ExtensionContext, notifyOnFinish: boolean, commandName: string): Promise<void> {
 		if (ctx.hasUI && ctx.mode === 'tui') {
-			if (!args.trim()) return prepareRepeat(ctx, commandName);
+			if (!args.trim()) { await prepareRepeat(ctx, commandName, library); return; }
 			const prefix = /^(\d+)(?:\s+([\s\S]+))?$/.exec(args.trim());
 			if (prefix && validRepeatCount(Number(prefix[1])) && repeatOptions(prefix[2] ?? '')?.rest === '') {
 				await insertRepeat(ctx, `/${commandName} ${args.trim()}`, false);
@@ -1010,9 +1043,11 @@ export default function (pi: ExtensionAPI) {
 	async function launch(ctx: ExtensionContext, plan: Plan, action: 'Start' | 'Resume' | 'Restart', completed: number, yes: boolean) {
 		const runtime = runtimeGeneration, generationBefore = state.generation;
 		if (!yes && !await preview(ctx, plan, action, completed, state.active)) return;
-		if (disposed || runtime !== runtimeGeneration || generationBefore !== state.generation) return;
+		if (disposed || runtime !== runtimeGeneration || generationBefore !== state.generation)
+			return ctx.ui.notify('Cycle not started. The session or active run changed.', 'warning');
 		const generation = supersedeActiveRun(ctx);
 		cycle = savePlan(pi, plan, completed);
+		shareRepeat = true;
 		compactEvery = cycle.compactEvery;
 		state = { ...emptyState(), active: true, mode: 'repeat', prompt: cycle.prompts[0], total: cycle.total,
 			nextIteration: completed + 1, notifyOnFinish: cycle.notify, generation };
@@ -1036,10 +1071,20 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("repeat-cycle", {
-		description: "Review and replay recent operator prompts. Use --yes to skip review.",
+		description: "Create a prompt sequence or replay recent operator prompts. Use --yes to skip review of recent prompts.",
 		getArgumentCompletions: prefix => repeatCompletions(prefix, true),
 		handler: async (args, ctx) => {
-			if (!args.trim() && ctx.hasUI && ctx.mode === 'tui') return prepareRepeat(ctx, 'repeat-cycle');
+			if (!args.trim() && ctx.hasUI && ctx.mode === 'tui') {
+				const runtime = runtimeGeneration, generation = state.generation;
+				let plan: Plan | undefined;
+				try { plan = await prepareRepeat(ctx, 'repeat-cycle', library); }
+				catch (error) { return ctx.ui.notify(`Cycle not started. Cannot prepare sequence: ${String(error)}`, 'error'); }
+				if (!plan) return;
+				if (disposed || runtime !== runtimeGeneration || generation !== state.generation)
+					return ctx.ui.notify('Cycle not started. The session or active run changed.', 'warning');
+				await launch(ctx, plan, 'Start', 0, false);
+				return;
+			}
 			const invocation = parseRepeatCycleInvocation(args);
 			if (!invocation) {
 				ctx.ui.notify(`Usage: /repeat-cycle <operator-prompts> <cycles> [--notify] [--compact-every N] [--yes] (maximum ${MAX_ITERATIONS} total runs). Example: /repeat-cycle 3 5`, "info");

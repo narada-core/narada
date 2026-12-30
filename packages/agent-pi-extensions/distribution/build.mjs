@@ -1,4 +1,4 @@
-// Build only the modules changed by the three patches, in a private npm install.
+// Build only the modules changed by the runtime patches, in a private npm install.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -12,7 +12,7 @@ const modules = 'node_modules/@earendil-works';
 const pi = `${modules}/pi-coding-agent`;
 for (const [pkg, files] of [
   ['agent', ['agent']],
-  ['coding-agent', ['core/agent-session', 'core/extensions/types', 'core/extensions/runner', 'modes/interactive/interactive-mode']],
+  ['coding-agent', ['core/agent-session', 'core/session-manager', 'core/extensions/types', 'core/extensions/runner', 'modes/interactive/interactive-mode', 'modes/interactive/components/user-message']],
 ]) {
   const dest = `${modules}/pi-${pkg === 'agent' ? 'agent-core' : pkg}`;
   if (json(`${dest}/package.json`).version !== '1.11.0') throw Error(`Unexpected runtime: ${dest}`);

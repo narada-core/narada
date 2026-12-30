@@ -1,0 +1,168 @@
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -454,6 +454,10 @@
+ 	private _followUpMessages: string[] = [];
+ 	/** Queued user messages whose images are normalized when they are delivered. */
+ 	private readonly _receipts = new WeakMap<AgentMessage, object>();
++
++	participantDisplay(message: AgentMessage) {
++		return this.sessionManager.participantDisplay(this._receipts.get(message));
++	}
+ 	private readonly _pendingReceipts = new WeakSet<object>();
+ 	private readonly _outcomes = new Map<object, (result: SubmissionOutcome) => void>();
+ 	private readonly _withdrawn = new WeakSet<object>();
+@@ -1331,7 +1335,7 @@
+ 				event.message.role === "toolResult"
+ 			) {
+ 				// Regular LLM message - persist as SessionMessageEntry
+-				entryId = this.sessionManager.appendMessage(event.message);
++				entryId = this.sessionManager.appendMessage(event.message, this.participantDisplay(event.message));
+ 			}
+ 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
+ 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -61,8 +61,11 @@
+ 	timestamp: string;
+ }
+ 
++export type ParticipantDisplay = { actor: string; nickname?: string };
++
+ export interface SessionMessageEntry extends SessionEntryBase {
+ 	type: "message";
++	participantDisplay?: ParticipantDisplay;
+ 	message: AgentMessage;
+ }
+ 
+@@ -997,6 +1000,17 @@
+  * handles compaction summaries and follows the path from root to current leaf.
+  */
+ export class SessionManager {
++	// Presentation only. Never put display metadata on an AgentMessage.
++	private readonly participantDisplays = new WeakMap<object, ParticipantDisplay>();
++
++	bindParticipantDisplay(receipt: object, display: ParticipantDisplay): void {
++		this.participantDisplays.set(receipt, { ...display });
++	}
++
++	participantDisplay(receipt?: object): ParticipantDisplay | undefined {
++		return receipt && this.participantDisplays.get(receipt);
++	}
++
+ 	private sessionId: string = "";
+ 	private sessionFile: string | undefined;
+ 	private sessionDir: string;
+@@ -1244,9 +1258,10 @@
+ 	 * so it is easier to find them.
+ 	 * These need to be appended via appendCompaction() and appendBranchSummary() methods.
+ 	 */
+-	appendMessage(message: Message | CustomMessage | BashExecutionMessage): string {
++	appendMessage(message: Message | CustomMessage | BashExecutionMessage, participantDisplay?: ParticipantDisplay): string {
+ 		const entry: SessionMessageEntry = {
+ 			type: "message",
++			...(participantDisplay && message.role === "user" ? { participantDisplay } : {}),
+ 			id: generateId(this.byId),
+ 			parentId: this.leafId,
+ 			timestamp: new Date().toISOString(),
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -4233,7 +4233,9 @@
+ 					if (this.chatContainer.children.length > 0) {
+ 						this.chatContainer.addChild(new Spacer(1));
+ 					}
+-					const skillBlock = parseSkillBlock(textContent);
++					const entry = options?.messageId ? this.sessionManager.getEntry(options.messageId) : undefined;
++					const display = entry?.type === "message" ? entry.participantDisplay : this.session.participantDisplay(message);
++					const skillBlock = display ? undefined : parseSkillBlock(textContent);
+ 					if (skillBlock) {
+ 						// Render skill block (collapsible)
+ 						const component = new SkillInvocationMessageComponent(
+@@ -4267,6 +4269,7 @@
+ 							this.getMarkdownTransformers(),
+ 							options?.messageId,
+ 							options?.timestamp,
++							display,
+ 						);
+ 						this.chatContainer.addChild(userComponent);
+ 					}
+--- a/packages/coding-agent/src/modes/interactive/components/user-message.ts
++++ b/packages/coding-agent/src/modes/interactive/components/user-message.ts
+@@ -1,4 +1,5 @@
+-import { Container, Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
++import type { ParticipantDisplay } from "../../../core/session-manager.ts";
++import { Container, Markdown, type MarkdownTheme, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+ import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
+ import { getMarkdownTheme, theme } from "../theme/theme.ts";
+ import { createMarkdownTransform } from "./markdown-transform.ts";
+@@ -17,7 +18,7 @@
+ 	private markdownTransformers: readonly MarkdownTransformer[];
+ 	private messageId?: string;
+ 	private timestamp?: string;
+-	private zoneLines?: { source: readonly string[]; lines: string[] };
++	private zoneLines?: { source: readonly string[]; lines: string[]; width: number };
+ 
+ 	constructor(
+ 		text: string,
+@@ -26,6 +27,7 @@
+ 		markdownTransformers: readonly MarkdownTransformer[] = [],
+ 		messageId?: string,
+ 		timestamp?: string,
++		private readonly participant?: ParticipantDisplay,
+ 	) {
+ 		super();
+ 		this.text = text;
+@@ -49,12 +51,12 @@
+ 		this.addChild(
+ 			new Markdown(
+ 				this.text,
+-				this.outputPad,
++				this.participant ? 0 : this.outputPad,
+ 				1,
+ 				this.markdownTheme,
+ 				{
+ 					color: (content: string) => theme.fg("userMessageText", content),
+-					bgColor: (content: string) => theme.bg("userMessageBg", content),
++					bgColor: this.participant ? undefined : (content: string) => theme.bg("userMessageBg", content),
+ 				},
+ 				{
+ 					preserveOrderedListMarkers: true,
+@@ -71,18 +73,35 @@
+ 		);
+ 	}
+ 
++	private frame(lines: readonly string[], width: number): string[] {
++		const { actor, nickname } = this.participant!;
++		const palette = [39, 171, 42, 214, 75, 203, 44, 141, 178, 112];
++		const color = palette[actor.charCodeAt(0) - 65];
++		const paint = (text: string, weight = 22) => process.env.NO_COLOR !== undefined ? text :
++			`\x1b[${weight};38;5;${color}m${text}\x1b[39;22m`;
++		const id = `[${actor}]`;
++		const name = typeof nickname === "string" && /^\p{L}[\p{L}\p{M}\p{N}_-]{0,31}$/u.test(nickname) ? ` ${nickname}` : "";
++		const full = `Published by ${id}${name}`;
++		const title = visibleWidth(full) + 4 <= width ? full : id + name;
++		if (width < 7) return [paint(width < 3 ? actor : id, 1), ...lines];
++		const label = width < 9 ? id : truncateToWidth(title, width - 4);
++		const top = paint("╭─ ", 2) + paint(label, 1) + paint(" " + "─".repeat(width - 4 - visibleWidth(label)), 2);
++		return [top, ...lines.map(line => paint("│ ") + line), paint("╰" + "─".repeat(width - 1), 2)];
++	}
++
+ 	override render(width: number): readonly string[] {
+-		const lines = super.render(width);
++		const framed = typeof this.participant?.actor === "string" && /^[A-J]$/.test(this.participant.actor);
++		const lines = super.render(framed && width >= 7 ? width - 2 : width);
+ 		if (lines.length === 0) {
+ 			return lines;
+ 		}
+ 
+ 		// Container output is shared across frames; copy it once per change instead of mutating it.
+-		if (this.zoneLines?.source !== lines) {
+-			const zoned = [...lines];
++		if (this.zoneLines?.source !== lines || this.zoneLines.width !== width) {
++			const zoned = framed ? this.frame(lines, width) : [...lines];
+ 			zoned[0] = OSC133_ZONE_START + zoned[0];
+ 			zoned[zoned.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + zoned[zoned.length - 1];
+-			this.zoneLines = { source: lines, lines: zoned };
++			this.zoneLines = { source: lines, lines: zoned, width };
+ 		}
+ 		return this.zoneLines.lines;
+ 	}

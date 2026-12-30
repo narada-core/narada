@@ -15,7 +15,7 @@ function setup(t) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: start });
   return function open() {
     const hooks = {}, events = new EventEmitter(), sent = [], notices = [], status = [], screens = [];
-    let choices = [], session = 'main', command;
+    let choices = [], session = 'main', command, tool;
     const ctx = { hasUI: true, mode: 'tui', sessionManager: { getSessionId: () => session },
       isIdle: () => true, hasPendingMessages: () => false,
       ui: { notify: text => notices.push(text), setStatus: (_, text) => status.push(text), getEditorText: () => '',
@@ -29,6 +29,7 @@ function setup(t) {
         }, input: () => choices.shift(), editor: () => choices.shift(), confirm: () => choices.shift() === true },
     };
     const pi = { events, on: (name, fn) => { hooks[name] = fn; }, sendUserMessage: text => { sent.push(text); hooks.before_agent_start({ prompt: text }, ctx); },
+      registerTool(spec) { assert.equal(spec.name, 'manage_schedules'); tool = spec; },
       registerCommand(name, spec) { assert.equal(name, 'scheduler'); command = spec.handler; } };
     register(pi, dir);
     const fire = name => hooks[name]({}, ctx);
@@ -41,11 +42,79 @@ function setup(t) {
       try { return JSON.parse(db.prepare('SELECT data FROM schedules WHERE id=1').get().data).history; }
       finally { db.close(); }
     }
-    return { menu, restart, fire, ctx, pi, events, sent, notices, status, screens, history,
+    const call = async (action, args = {}) => JSON.parse((await tool.execute('test', { action, ...args }, undefined, undefined, ctx)).content[0].text);
+    const grant = (...names) => menu('Main model permissions', ...names.flatMap(name => [name, true]), 'Back');
+    return { menu, restart, fire, ctx, pi, events, sent, notices, status, screens, history, call, grant,
       add: (name = 'Check') => menu('Add', name, `Do ${name}`, 'Every N minutes', '1', 'Set number', '2', true),
       tick: seconds => t.mock.timers.tick(seconds * 1000) };
   };
 }
+
+const recurring = { name: 'Check', prompt: 'Review', minutes: 1, runs: 'unlimited' };
+
+test('Main creates unlimited paused schedules without view or activation authority', async t => {
+  const h = setup(t)();
+  assert.deepEqual((await h.call('permissions')).allowed, []);
+  for (const action of ['list', 'inspect', 'create', 'enable', 'disable', 'edit', 'delete']) await assert.rejects(h.call(action), /permission is off/);
+  await h.grant('Create');
+  const { id, status } = await h.call('create', recurring);
+  assert.equal(status, 'paused');
+  h.tick(120);
+  assert.deepEqual(h.sent, []);
+  await assert.rejects(h.call('enable', { id }), /permission is off/);
+  await h.grant('Enable');
+  h.restart();
+  await h.call('enable', { id });
+  await assert.rejects(h.call('inspect', { id }), /permission is off/);
+  for (let i = 0; i < 3; i++) { h.tick(60); h.fire('agent_settled'); }
+  assert.deepEqual(h.sent, ['Review', 'Review', 'Review']);
+  h.restart('other');
+  assert.deepEqual((await h.call('permissions')).allowed, []);
+  h.restart('main');
+  await h.menu('Main model permissions', 'Reset', 'Back');
+  assert.deepEqual((await h.call('permissions')).allowed, []);
+});
+
+test('operator schedules: independent grants, lock, stable ID and run limits', async t => {
+  const h = setup(t)();
+  await h.add();
+  await h.grant('View', 'Disable');
+  const [{ id, creator }] = (await h.call('list')).schedules;
+  assert.equal(creator, 'Operator');
+  h.tick(60);
+  await h.call('disable', { id });
+  h.fire('agent_settled');
+  assert.match(h.history()[0], /Settled/);
+  await h.grant('Enable', 'Edit', 'Delete');
+  await h.call('enable', { id });
+  assert.equal((await h.call('inspect', { id })).remaining, 1);
+  await assert.rejects(h.call('edit', { id, ...recurring }), /Pause/);
+  await h.menu('1.', 'Pause and lock');
+  h.restart();
+  for (const action of ['enable', 'edit', 'delete']) await assert.rejects(h.call(action, { id }), /unlock/);
+  await h.menu('1.', 'Unlock');
+  await h.call('edit', { ...recurring, id, runs: 1 });
+  const job = await h.call('inspect', { id });
+  assert.equal(job.status, 'paused');
+  assert.equal(job.prompt, 'Review');
+  assert.equal(job.creator, 'Operator');
+  await h.call('enable', { id }); h.tick(60); h.fire('agent_settled');
+  await assert.rejects(h.call('enable', { id }), /runs left/);
+  await h.call('delete', { id });
+  assert.deepEqual((await h.call('list')).schedules, []);
+});
+
+test('invalid inputs and stale grants do not authorize a schedule', async t => {
+  const open = setup(t), h = open();
+  await h.grant('Create', 'View');
+  for (const invalid of [{ minutes: 0 }, { runs: undefined }, { runs: 0 }, { prompt: ' /repeat' }, { cron: '* * * * *' }]) {
+    await assert.rejects(h.call('create', { ...recurring, ...invalid }));
+  }
+  const other = open();
+  await h.menu('Main model permissions', 'Reset', 'Back');
+  await assert.rejects(other.call('list'), /unavailable/);
+  await assert.rejects(other.call('create', recurring), /unavailable/);
+});
 
 test('calendar: local time, leap days, monthly skips, weekdays, cron steps and validation', () => {
   const next = (cron, after = start) => stamp(nextTime({ kind: 'calendar', cron }, after));

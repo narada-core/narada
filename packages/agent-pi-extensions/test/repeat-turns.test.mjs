@@ -8,7 +8,7 @@ import registerThreshold from '../extensions/on-context-threshold.ts';
 
 import extension, { parseRepeatCycleInvocation, parseRepeatInvocation, repeatStopReason, transitionEventPointer } from '../extensions/repeat-turns.ts';
 
-function createHarness(events = { on() {}, off() {}, emit() {} }) {
+function createHarness(events = { on() {}, off() {}, emit() {} }, library) {
   const commands = new Map();
   const handlers = new Map();
   const sent = [];
@@ -21,7 +21,7 @@ function createHarness(events = { on() {}, off() {}, emit() {} }) {
     sendUserMessage(message) { sent.push(message); },
     registerCommand(name, options) { commands.set(name, options); },
   };
-  extension(pi);
+  extension(pi, library);
   const context = {
     mode: 'tui', hasUI: true,
     cwd: 'C:/Users/andrey/src/narada',
@@ -104,12 +104,12 @@ test('setup prepares an editable command, supports custom intervals, and never d
     ['repeat', ['1', '6'], ['--compact', 'Every 2', 'Insert'], '/repeat 6 --compact-every 2 '],
     ['repeat-cycle', ['1', '1', '6'], ['--notify', 'On', '--compact', 'Every 2', 'Insert'], '/repeat-cycle 1 6 --notify --compact-every 2'],
     ['repeat', ['10'], ['cancel'], ''],
-    ['repeat-cycle', ['2', undefined], 'Every', ''],
+    ['repeat-cycle', ['2', undefined], [], ''],
     ['repeat', ['3', undefined], ['--notify', 'On', 'Insert', 'Insert'], '/repeat 3 --notify '],
   ]) {
     editor = '';
     inputs = [...answers, 'inspect this'];
-    selection = option;
+    selection = name === 'repeat-cycle' ? ['Use recent prompts', ...option] : option;
     await h.commands.get(name).handler('', h.context);
     assert.equal(editor, expected.endsWith(' ') ? expected + 'inspect this' : expected);
   }
@@ -230,7 +230,7 @@ test('compaction failure stops the queue and stale callbacks cannot restart a ru
   }
 });
 
-test('participant delivery failures do not stop repeat or enable sharing on later commands', async () => {
+test('delivery failures do not stop repeat; repeat-then-notify stays private and cycles share each step', async () => {
   const events = new EventEmitter(), h = createHarness(events), shared = [];
   events.on('narada:repeat-dispatch', dispatch => {
     if (dispatch.prompt === undefined) return;
@@ -248,7 +248,7 @@ test('participant delivery failures do not stop repeat or enable sharing on late
   await h.commands.get('repeat-cycle').handler('1 1', h.context);
   await completeIteration(h, 'done');
   assert.equal(h.sent.length, 4);
-  assert.deepEqual(shared, ['check', 'check']);
+  assert.deepEqual(shared, ['check', 'check', 'previous']);
 });
 
 test('cycle counts each replayed prompt, not groups of prompts', async () => {
@@ -278,14 +278,14 @@ test('repeat-cycle snapshots eligible inputs and replays them in order', async (
   assert.deepEqual(h.sent, ['first', 'second', 'first', 'second']);
 });
 
-function cycleSession(branch = []) {
-  const h = createHarness();
-  h.context.sessionManager = { getBranch: () => [...branch, ...h.entries.map(({type, data}) => ({ type: 'custom', customType: type, data }))] };
+function cycleSession(branch = [], library) {
+  const h = createHarness(undefined, library);
+  h.context.sessionManager = { getSessionId: () => 'here', getBranch: () => [...branch, ...h.entries.map(({type, data}) => ({ type: 'custom', customType: type, data }))] };
   h.command = (name, args = '') => h.commands.get(`repeat-${name}`).handler(args, h.context);
   h.input = (text, source = 'interactive', images) => h.handlers.get('input')({ text, source, images }, h.context);
   h.reopen = async () => {
     await h.handlers.get('session_shutdown')({}, h.context);
-    const next = cycleSession(structuredClone(h.context.sessionManager.getBranch()));
+    const next = cycleSession(structuredClone(h.context.sessionManager.getBranch()), library);
     await next.handlers.get('session_start')({}, next.context);
     return next;
   };
@@ -333,6 +333,91 @@ test('Grothendieck: compaction after step 3 does not stall or rotate the next se
   await h.command('cycle', '5 2 --yes');
   for (let i = 0; i < 10; i++) await completeIteration(h, 'done');
   assert.deepEqual(h.sent, [...prompts, ...prompts, ...prompts]);
+});
+
+function sequenceDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-sequences-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('create a sequence without history, edit the order, review and run twice', async t => {
+  const library = sequenceDir(t), h = cycleSession([], library);
+  const steps = ['Create sequence', 'Add prompt', 'Add prompt', 'Add prompt', '3. drop', 'Remove',
+    '2. first', 'Move up', '2. second', 'Edit', 'Continue to options', '--notify', 'On', 'Review sequence', 'Start'];
+  const texts = ['second', 'first', 'drop', 'second\nline'];
+  const counts = ['Checks', '101', '2'];
+  h.context.ui.input = () => counts.shift();
+  h.context.ui.editor = () => texts.shift();
+  h.context.ui.select = (_, rows) => {
+    assert.deepEqual(h.sent, []);
+    const step = steps.shift();
+    if (step === 'Start') assert.deepEqual(rows.slice(0, 2), ['1. first', '2. second line']);
+    const choice = rows.find(row => row.startsWith(step));
+    assert.ok(choice, `${step} missing from ${rows}`);
+    return choice;
+  };
+  await h.command('cycle');
+  assert.equal(steps.length, 0);
+  for (let i = 0; i < 4; i++) await completeIteration(h, 'ok');
+  assert.deepEqual(h.sent, ['first', 'second\nline', 'first', 'second\nline']);
+});
+
+test('cancel review without dispatch, then open the saved plan in a different chat', async t => {
+  const library = sequenceDir(t), h = cycleSession([], library);
+  const steps = ['Create sequence', 'Add prompt', 'Add prompt', 'Add prompt', 'Continue to options', 'Review sequence', 'Cancel'];
+  const texts = ['  ', '/quit', 'valid'];
+  h.context.ui.editor = () => texts.shift();
+  const answers = ['Test sequence', '3'];
+  h.context.ui.input = () => answers.shift();
+  h.context.ui.select = (_, rows) => {
+    if (rows.includes('Start')) assert.deepEqual(rows, ['1. valid', 'Start', 'Cancel']);
+    return steps.shift();
+  };
+  await h.command('cycle');
+  assert.equal(steps.length, 0);
+  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.entries, []);
+  const other = cycleSession([], library);
+  other.context.sessionManager.getSessionId = () => 'another';
+  other.context.cwd = tmpdir();
+  const actions = ['Saved sequences', '1. Test sequence · 1 prompt × 3 cycles', 'Review and run', 'Start'];
+  other.context.ui.select = (_, rows) => {
+    const next = actions.shift();
+    assert.ok(rows.includes(next));
+    return next;
+  };
+  await other.command('cycle');
+  for (let i = 0; i < 3; i++) await completeIteration(other, 'done');
+  assert.deepEqual(other.sent, ['valid', 'valid', 'valid']);
+});
+
+test('a failed sequence save reports the problem and never starts a run', async t => {
+  const h = cycleSession([], join(sequenceDir(t), 'invalid\0path'));
+  const steps = ['Create sequence', 'Add prompt'];
+  h.context.ui.select = () => steps.shift();
+  h.context.ui.input = () => 'Draft';
+  h.context.ui.editor = () => 'first';
+  await h.command('cycle');
+  assert.match(h.notifications.at(-1).message, /Cycle not started/);
+  assert.deepEqual(h.sent, []);
+});
+
+test('sequence autosaves before options and can be removed from the profile', async t => {
+  const library = sequenceDir(t), h = cycleSession([], library);
+  const steps = ['Create sequence', 'Add prompt', undefined];
+  h.context.ui.select = () => steps.shift();
+  h.context.ui.input = () => 'Draft';
+  h.context.ui.editor = () => 'first';
+  await h.command('cycle');
+  const other = cycleSession([], library);
+  other.context.ui.confirm = () => true;
+  const choices = ['Saved sequences', '1. Draft', 'Delete'];
+  other.context.ui.select = (_, rows) => { const prefix = choices.shift(); return rows.find(row => row.startsWith(prefix)); };
+  await other.command('cycle');
+  assert.equal(choices.length, 0);
+  assert.match(other.notifications.at(-1).message, /No saved sequences/);
+  assert.deepEqual(other.sent, []);
 });
 
 test('review, cancel, edit and skip review; restart preserves exact sequence across new input and reload', async () => {

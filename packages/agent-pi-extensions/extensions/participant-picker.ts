@@ -1,5 +1,4 @@
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { loadTui, renderSections, type MenuRow } from './section-menu.js';
 import { stripVTControlCharacters } from 'node:util';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 
@@ -8,9 +7,6 @@ export type ListState = { query: string; row: number };
 export type Access = { files: string; tools: string; auto: string; publishing: string };
 export type Entry = { label: string; route?: number; keywords?: string; values?: string; leaf?: string; access?: Access; individuallyPaused?: boolean; actor?: string; detail?: string; name?: string; model?: string; mode?: string; drafts?: number };
 export type Selection = { label: string; route?: number; shortcut?: 'Rename' | 'Remove' };
-
-const loadTui = () => import(pathToFileURL(
-  createRequire(import.meta.resolve('@earendil-works/pi-coding-agent')).resolve('@earendil-works/pi-tui')).href);
 
 // Pi's extension selector stops at the ends. Keep cyclic navigation local to participants.
 type UI = ExtensionContext['ui'];
@@ -264,7 +260,6 @@ export async function pickParticipant(ctx: ExtensionContext, entries: Entry[], s
       ].join('\n')), ''];
       const selected = rows[state.row];
       const matches = rows[0] === noMatch ? 0 : rows.length;
-      const firstControl = state.query.trim() ? rows.length : rows.findIndex(row => !row.actor && row !== noMatch);
       const wide = width >= 86 && count > 0;
       const details = selected?.route !== undefined && visibleWidth(selected.label) + 2 > width
         ? wrap(selected.label) : selected?.detail ? wrap(selected.detail) : [];
@@ -274,32 +269,32 @@ export async function pickParticipant(ctx: ExtensionContext, entries: Entry[], s
         return text + ' '.repeat(size - visibleWidth(text));
       };
       const table = (who: string, activity: string, mode: string, files: string, tools: string, auto: string) =>
-        field(who, width - 59) + field(activity, 9) + field(mode, 19) + field(files, 13) + field(tools, 11) + auto;
-      const start = Math.min(Math.max(0, state.row - Math.floor(height / 2)), Math.max(0, rows.length - height));
-      const roster = rows.slice(start, start + height).flatMap((item, i) => {
-        const active = start + i === state.row;
+        field(who, width - 61) + field(activity, 9) + field(mode, 19) + field(files, 13) + field(tools, 11) + auto;
+      const participantHeading = wide ? ' ' + table('Participant (model)', 'State', 'Publishing', 'Files', 'Tools', 'Auto') : 'Participants';
+      const roster = rows.map((item): MenuRow => {
         let text = item.label;
         if (item.actor) {
           const status = `${item.drafts ? `${item.drafts} draft${item.drafts === 1 ? '' : 's'} · ` : ''}${item.mode}`;
-          const space = Math.max(1, width - 4 - visibleWidth(status));
-          const who = truncateToWidth(space < 24 ? item.name! : `${item.name} (${item.model})`, space);
           const activity = item.individuallyPaused ? 'Paused' : 'Active';
-          text = wide && item.access ? table(`${item.name} (${item.model})`, activity, item.access.publishing, item.access.files, item.access.tools, item.access.auto)
-            : item.access ? `${item.name} · ${activity} · ${status}` : who + ' '.repeat(Math.max(1, space - visibleWidth(who) + 2)) + status;
+          const who = `${item.name} (${item.model})`;
+          const row: MenuRow = { label: item.name!, section: participantHeading, status: item.individuallyPaused ? 'paused' : 'active' };
+          if (wide && item.access) row.label = table(who, activity, item.access.publishing, item.access.files, item.access.tools, item.access.auto);
+          else {
+            row.detail = item.access ? `${activity} · ${status}` : status;
+            if (!item.access && visibleWidth(`${who} · ${status}`) + 4 <= width) row.label = who;
+          }
+          return row;
         }
         if (item.route !== undefined && visibleWidth(text) + 2 > width) {
           const leaf = item.leaf!.split(' › ').at(-1)!;
           const prefix = truncateToWidth(text.split(' › ')[0], Math.max(1, width - visibleWidth(leaf) - 7));
           text = `${prefix} … › ${leaf}`;
         }
-        const line = clip(`${active ? '> ' : '  '}${text}`);
-        return [...(start + i >= firstControl && (i === 0 || start + i === firstControl) ? [muted('Session controls')] : []),
-          active ? theme.fg('accent', line) : line];
+        return { label: text, section: item === noMatch ? undefined : item.route !== undefined ? 'Commands' : 'Session controls' };
       });
       return [theme.fg('accent', clip(`Participants · ${count}/${maximum} · ${count ? 'Connected' : 'Disconnected'}`)),
         muted(state.query ? `Search: ${state.query}▏ · ${matches} matches` : 'Search: ▏ Participant, model, command or setting'),
-        ...(wide && rows[start]?.actor ? [muted('  ' + table('Participant (model)', 'State', 'Publishing', 'Files', 'Tools', 'Auto'))] : []),
-        ...roster, '',
+        ...renderSections(roster, state.row, width, height, theme, { truncateToWidth, visibleWidth }), '',
         ...wrap(`${entries.filter(e => e.actor && !e.individuallyPaused).length} active · ${entries.filter(e => e.actor && e.individuallyPaused).length} paused · ${entries.reduce((sum, e) => sum + (e.drafts ?? 0), 0)} drafts · Main management: ${management ? 'On' : 'Off'}`),
         ...(count || management ? [muted(`Configuration: ${saved ? 'Saved' : 'Not saved'}`)] : []),
         ...details,

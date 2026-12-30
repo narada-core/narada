@@ -17,7 +17,7 @@ import { participantSessions } from './participant-sessions.js';
 import { participantFiles, publicReadNotice, type Choice, type Block } from './participant-files.js';
 import { stripVTControlCharacters } from 'node:util';
 import { permissions, permissionKeys, legacyPermissions, permissionReport, isPermission, instructionChange, settingChange, type Permission } from './participant-management.js';
-import { settingPaths, autoReplyWarning, editField, editInstructions, editSettings, effective, instructionState, modelLimits, saveParticipantConfig, sessionDefaults, validateOverrides, type Defaults, type Overrides } from './participant-settings.js';
+import { settingPaths, autoReplyWarning, editField, editInstructions, editInstructionText, editSettings, effective, instructionState, modelLimits, saveParticipantConfig, sessionDefaults, validateOverrides, type Defaults, type Overrides } from './participant-settings.js';
 
 const publicationType = 'narada:participant-publication-v1';
 const actions = [
@@ -158,7 +158,8 @@ async function pickCommand(ctx: ExtensionContext, title: string, menu: Menu, nam
   }
 }
 
-type Submit = (text: string, current: () => boolean, author?: string, signal?: AbortSignal) => void;
+type BindDisplay = (receipt: object) => void;
+type Submit = (text: string, current: () => boolean, author?: string, signal?: AbortSignal, bindDisplay?: BindDisplay) => void;
 type Origin = { author?: string; unverified: boolean };
 const deliveryNotice = 'Each public post goes to Main as user input. Verified posts use the delivery rules for their author. Participants with peer restrictions do not receive unverified extension input directly. Main can still quote it. It can start a paid turn or steer an active turn and can lead to tool use. This also applies to repeat runs. Use approval or deny publication to prevent automatic submission.';
 type Member = { actor: string; individuallyPaused?: boolean; identity: string; fileAccess: boolean; model: Choice; nickname?: string; mode: PublicationMode; overrides: Overrides };
@@ -431,12 +432,20 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         text = `Output limit reached. Optional report: ${path}`;
         reports.add(text);
       }
-      // Status notifications can replace each other during /repeat. Keep the
-      // byline in terminal history, never in the user message or model context.
-      try { pi.appendEntry(publicationType, { actor, nickname: names.get(actor) }); }
-      catch { notify(`${name(actor)}: ${text}`); }
+      // Snapshot the public name before queueing. Only the receipt identifies
+      // the actual user message, even when several participants post identical text.
+      const display = { actor, nickname: names.get(actor) };
+      const manager = ctx.sessionManager as typeof ctx.sessionManager & {
+        bindParticipantDisplay?(receipt: object, data: typeof display): void;
+      };
+      const bind = manager.bindParticipantDisplay;
+      if (!bind) {
+        try { pi.appendEntry(publicationType, display); }
+        catch { notify(name(actor)); }
+      }
       const signal = interruptions.get(actor)!.signal;
-      submit(text, () => current() && !signal.aborted, actor, signal);
+      submit(text, () => current() && !signal.aborted, actor, signal,
+        bind && (receipt => bind.call(manager, receipt, display)));
     }
     const publicRequests = new Map<string, Promise<void>>();
     function nickname(actor: string) {
@@ -620,7 +629,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
           if (!valid() || recipient !== name(actor) || blocked()) throw Error();
           const content = JSON.stringify({ actor, question });
           const reply = await files.request(actor, choices[actors.indexOf(actor)],
-            `You are ${recipient}. Answer the operator's private question in plain text. Only the operator sees your reply. Do not publish.`,
+            `You are ${recipient}. Answer the operator's private question in plain text. Only the operator sees your reply. Do not publish. Public and private conversations have separate memory. You cannot see public history here. If asked about prior messages, distinguish this private conversation from the public chat. Do not infer public delivery or participation from private history.`,
             [], content, signal, true, usage.privateCall(identities[actors.indexOf(actor)]), config, 'private',
             result => result.stopReason === 'stop' && result.content.every(b => b.type === 'text' || b.type === 'thinking') &&
               result.content.some(b => b.type === 'text' && b.text.trim()));
@@ -842,6 +851,13 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
               continue;
             }
             await this.command(['name', actor, value], ui);
+            if (!current()) return;
+            const instructions = await editInstructionText(ui, display(actor), settings(actor).instructions);
+            if (!current()) return;
+            if (instructions !== undefined) {
+              this.checkChange();
+              await this.updateSettings(actor, { ...overrides.get(actor), instructions }, ui);
+            }
             break;
           }
         }
@@ -1215,15 +1231,16 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   // receipts must never authenticate a later Pi input event.
   let held = submissionQueue();
   let literal = held.extension();
-  const owners = new WeakMap<Receipt, { current: () => boolean; author?: string; signal?: AbortSignal }>();
+  const owners = new WeakMap<Receipt, { current: () => boolean; author?: string; signal?: AbortSignal; bindDisplay?: BindDisplay }>();
   let compacting = false, nativeCompaction = false;
   let drain: NodeJS.Immediate | undefined;
-  function handoff(text: string, current: () => boolean, author?: string, signal?: AbortSignal) {
+  function handoff(text: string, current: () => boolean, author?: string, signal?: AbortSignal, bindDisplay?: BindDisplay) {
     const generation = held;
     const valid = () => generation === held && current();
     const options = { deliverAs: 'steer' as const, expandPromptTemplates: false,
       ...(nativeCompaction && { compactionCurrent: valid }),
       onSubmission(receipt: object, outcome?: Promise<string>, withdraw?: () => void) {
+        bindDisplay?.(receipt);
         submissions.set(receipt, { author: author ?? 'O', current: valid });
         if (withdraw && signal) {
           if (signal.aborted) withdraw();
@@ -1239,10 +1256,10 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
       } };
     pi.sendUserMessage(text, options);
   }
-  const submit: Submit = (text, current, author, signal) => {
+  const submit: Submit = (text, current, author, signal, bindDisplay) => {
     if (!current()) return;
-    if (!nativeCompaction && (compacting || drain || held.size)) owners.set(literal.submit(text, 'steer'), { current, author, signal });
-    else handoff(text, current, author, signal);
+    if (!nativeCompaction && (compacting || drain || held.size)) owners.set(literal.submit(text, 'steer'), { current, author, signal, bindDisplay });
+    else handoff(text, current, author, signal, bindDisplay);
   };
   function replaceQueue() {
     nativeCompaction = compacting = false;
@@ -1265,7 +1282,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
         owners.delete(receipt);
         if (!owner?.current()) { batch.finish('rejected'); continue; }
         try {
-          handoff(text, owner.current, owner.author, owner.signal);
+          handoff(text, owner.current, owner.author, owner.signal, owner.bindDisplay);
           batch.finish('handedOff');
         } catch {
           batch.finish('rejected');

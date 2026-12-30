@@ -59,6 +59,37 @@ export function position(plan: Plan, completed: number) {
   return `Cycle ${Math.floor(i / n) + 1}/${plan.total / n} · Prompt ${i % n + 1}/${n}`;
 }
 
+function promptRows(prompts: string[]) {
+  return prompts.map((text, i) => `${i + 1}. ${text.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').slice(0, 150)}`);
+}
+
+export async function composeSequence(ctx: ExtensionContext, limit: number, name: string, prompts: string[], save: () => void) {
+  while (true) {
+    const rows = promptRows(prompts);
+    const choices = [...(prompts.length < limit ? ['Add prompt'] : []), ...rows,
+      ...(prompts.length ? ['Continue to options', 'Save and close'] : ['Cancel'])];
+    const choice = await ctx.ui.select(`${name} · ${prompts.length}/${limit}${prompts.length ? ' · Saved' : ''}\nSelect a prompt to edit, move or remove it.`, choices);
+    if (!choice || choice === 'Cancel' || choice === 'Save and close') return false;
+    if (choice === 'Continue to options') return true;
+    const add = choice === 'Add prompt';
+    const i = add ? prompts.length : rows.indexOf(choice);
+    if (i < 0) return;
+    const action = add ? 'Edit' : await ctx.ui.select(rows[i], ['Edit', ...(i ? ['Move up'] : []),
+      ...(i + 1 < prompts.length ? ['Move down'] : []), ...(prompts.length > 1 ? ['Remove'] : []), 'Back']);
+    if (action === 'Remove') prompts.splice(i, 1);
+    else if (action === 'Move up' || action === 'Move down') {
+      const j = i + (action === 'Move up' ? -1 : 1);
+      [prompts[i], prompts[j]] = [prompts[j], prompts[i]];
+    } else if (action === 'Edit') {
+      const text = await ctx.ui.editor(`Prompt ${i + 1}`, prompts[i] ?? '');
+      if (text === undefined) continue;
+      if (!eligible(text)) { ctx.ui.notify('Use nonempty text, not a slash command.', 'warning'); continue; }
+      prompts[i] = text;
+    } else continue;
+    save();
+  }
+}
+
 export async function preview(ctx: ExtensionContext, plan: Plan, action: 'Start' | 'Resume' | 'Restart' | 'Status', completed: number, replacing: boolean) {
   if (!ctx.hasUI || ctx.mode !== 'tui') {
     ctx.ui.notify('Open an interactive chat to review the cycle or use --yes to skip review.', 'warning');
@@ -70,9 +101,9 @@ export async function preview(ctx: ExtensionContext, plan: Plan, action: 'Start'
     (action === 'Resume' ? '\nCheck the chat. The interrupted prompt can run again.' : '') +
     (replacing ? '\nThis replaces the active run.' : '');
   while (true) {
-    const rows = plan.prompts.map((text, i) => `${i + 1}. ${text.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').slice(0, 150)}`);
+    const rows = promptRows(plan.prompts);
     const exit = action === 'Status' ? 'Close' : 'Cancel';
-    const choice = await ctx.ui.select(`${title}\nSelect a prompt to ${action === 'Start' ? 'review or edit' : 'review'} it.`,
+    const choice = await ctx.ui.select(`${title}\nSelect a prompt to ${action === 'Start' ? 'review or edit' : 'review'} it.${action === 'Start' ? ' Select Start below the prompts to run.' : ''}`,
       [...rows, ...(action === 'Status' ? [] : [action]), exit]);
     if (!choice || choice === exit) return false;
     if (choice === action) return true;

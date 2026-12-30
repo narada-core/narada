@@ -6,7 +6,7 @@ mkdir -p "$home/releases"
 home=$(cd "$home" && pwd)
 select_release() {
   local name=$1
-  [[ $name =~ ^1\.11\.0-narada\.[23]-[a-zA-Z0-9]+$ && -f "$home/releases/$name/verified" ]] || {
+  [[ $name =~ ^1\.11\.0-narada\.[234]-[a-zA-Z0-9]+$ && -f "$home/releases/$name/verified" ]] || {
     echo "No verified release: $name" >&2; exit 1;
   }
   printf '%s\n' "$name" > "$home/current.$$"
@@ -19,7 +19,7 @@ case ${1:-} in
     [[ -f "$src/distribution/build.mjs" ]] || { echo 'Run install from the extracted package.' >&2; exit 1; }
     for tool in node npm curl sha256sum tar patch; do command -v "$tool" >/dev/null || { echo "Missing: $tool" >&2; exit 1; }; done
     node -e 'const [major,minor]=process.versions.node.split(".").map(Number); if (major<22 || major===22 && minor<19) throw Error("Use Node.js 22.19 or later")'
-    release=$(mktemp -d "$home/releases/1.11.0-narada.3-XXXXXXXX")
+    release=$(mktemp -d "$home/releases/1.11.0-narada.4-XXXXXXXX")
     trap 'if [[ ! -f "$release/verified" ]]; then rm -rf "$release"; fi' EXIT
     cd "$release"
     mkdir source bundle
@@ -30,8 +30,8 @@ case ${1:-} in
       curl -fsSL --retry 2 https://codeload.github.com/earendil-works/pi/tar.gz/refs/tags/v1.11.0 -o pi.tar.gz
     fi
     echo '07f66fd63c6beeb0a47fcec056b04a7bc925784fd7dbb1e816703f24795246fb  pi.tar.gz' | sha256sum -c -
-    tar -xzf pi.tar.gz -C source --strip-components=1 pi-1.11.0/packages/{agent/src/agent.ts,coding-agent/src/core/agent-session.ts,coding-agent/src/core/extensions/{runner,types}.ts,coding-agent/src/modes/interactive/interactive-mode.ts}
-    for change in manual-compaction submission-receipts submission-withdrawal; do
+    tar -xzf pi.tar.gz -C source --strip-components=1 pi-1.11.0/packages/{agent/src/agent.ts,coding-agent/src/core/{agent-session,session-manager}.ts,coding-agent/src/core/extensions/{runner,types}.ts,coding-agent/src/modes/interactive/{interactive-mode,components/user-message}.ts}
+    for change in manual-compaction submission-receipts submission-withdrawal participant-display; do
       tr -d '\r' < "$src/patches/pi-$change.patch" | patch --batch --fuzz=0 -p1 -d source
     done
     cp "$src/distribution/runtime-lock.json" package-lock.json
@@ -42,6 +42,7 @@ case ${1:-} in
     dist=node_modules/@earendil-works/pi-coding-agent/dist
     node "$dist/cli.js" --version
     node "$src/test/participant-sdk-disposal.mjs" "$dist/index.js"
+    node "$src/test/participant-display.mjs" "$dist/index.js"
     rm -rf source pi.tar.gz check-profile
     mkdir -p "$home/bin"
     cp "$src/distribution/narada-pi" "$home/bin/narada-pi.$$"

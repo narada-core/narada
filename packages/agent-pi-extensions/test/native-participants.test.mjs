@@ -221,7 +221,7 @@ function setup(t, reply, hooks = {}) {
         return result;
       }
       for (let i = 0; i < 20; i++) {
-        if (list.render(100).some(line => line.startsWith(`> ${step}`))) {
+        if (list.render(100).some(line => line.replace(/^→ [●○] /, '→ ').startsWith(`→ ${step}`) || line.startsWith(`> ${step}`))) {
           list.handleInput(':confirm');
           return result;
         }
@@ -275,8 +275,25 @@ async function repeatSession(t, reply) {
     await handlers.get('agent_settled')({ aborted }, ctx);
     await h.fire('agent_settled', { aborted });
   }
-  return { ...h, sent, run, complete, startRepeat: () => handlers.get('session_start')({}, ctx), cancel: () => commands.get('repeat-cancel')('', ctx) };
+  async function runCycle(prompts, cycles) {
+    ctx.sessionManager.getBranch = () => prompts.map(data => ({ type: 'custom', customType: 'narada:cycle-input-v1', data }));
+    await commands.get('repeat-cycle')(`${prompts.length} ${cycles} --yes`, ctx);
+  }
+  return { ...h, sent, run, runCycle, complete, startRepeat: () => handlers.get('session_start')({}, ctx), cancel: () => commands.get('repeat-cancel')('', ctx) };
 }
+
+test('each cycle step delivers the current prompt and Main reply once, including the final step', async t => {
+  const h = await repeatSession(t, silent);
+  await h.runCycle(['review', 'repair'], 2);
+  for (const prompt of ['review', 'repair', 'review', 'repair']) {
+    assert.equal(h.sent.at(-1), prompt);
+    const before = h.requests.length;
+    await h.complete();
+    assert.equal(h.requests.length, before + 1);
+    assert.deepEqual(h.requests.at(-1).messages, [{ author: 'O', text: prompt }, { author: 'P', text: 'Main reply' }]);
+  }
+  assert.equal(h.sent.length, 4);
+});
 
 test('repeat waits through the final turn and releases the prompt for later ordinary input', async t => {
   const h = await repeatSession(t, silent);
@@ -2061,7 +2078,8 @@ test('session controls have no pause or resume action', async t => {
     screen = list.render(100).join('\n');
   };
   await h.command('');
-  assert.match(screen, /Session controls\n  Add participant\n> Disconnect all participants/);
+  assert.match(screen, /──  Participant \(model\).*Publishing.*\n  ● A/);
+  assert.match(screen, /── Session controls ─+\n  Add participant\n→ Disconnect all participants/);
   assert.doesNotMatch(screen, /Pause requests|Resume requests/);
 });
 
@@ -2078,7 +2096,7 @@ test('narrow roster shows draft and pause counts and finds session controls by n
     assert.match(screen(), /9 active · 1 paused/);
     assert.match(screen(), /2 drafts · Automatic/);
     for (let i = 0; i < 9; i++) list.handleInput(':down');
-    assert.match(screen(), /> Side \[J\]/);
+    assert.match(screen(), /→ ● Side \[J\]/);
     list.handleInput('nomatch');
     assert.match(screen(), /No matching participants/);
     assert.doesNotMatch(screen(), /Usage/);
@@ -2107,8 +2125,8 @@ test('limits search opens each group in its own scope and Back restores the sear
       assert.ok(text.includes(path), text);
       assert.doesNotMatch(text, /Resource limits ›/);
       if (query === 'limi') assert.match(text, /File limits/);
-      for (let i = 0; i < 10 && !list.render(120).includes(`> ${path}`); i++) list.handleInput(':down');
-      assert.ok(list.render(120).includes(`> ${path}`));
+      for (let i = 0; i < 10 && !list.render(120).includes(`→ ${path}`); i++) list.handleInput(':down');
+      assert.ok(list.render(120).includes(`→ ${path}`));
       list.handleInput(':confirm');
     }, 'Back', list => {
       assert.ok(list.render(120).join('\n').includes(`Search: ${query}▏`));
@@ -2124,7 +2142,7 @@ test('search by option value opens Participant execution without changing it', a
   const h = setup(t, silent);
   const screens = await h.menu(list => {
     list.handleInput('PARALLEL');
-    assert.match(list.render(100).join('\n'), /> Session settings › Conversation › Participant execution/);
+    assert.match(list.render(100).join('\n'), /→ Session settings › Conversation › Participant execution/);
     list.handleInput(':confirm');
   }, 'Back');
   assert.match(screens[0].title, /Current: sequential/);
@@ -2163,7 +2181,7 @@ test('participant search opens the selected breadcrumb and returns to the same r
   const screens = await h.menu(list => {
     list.handleInput('luna thinking');
     const text = list.render(110).join('\n');
-    assert.match(text, /> Luna \[B\] › Settings › Model settings › Thinking level/);
+    assert.match(text, /→ Luna \[B\] › Settings › Model settings › Thinking level/);
     assert.doesNotMatch(text, /Default settings|A › Settings/);
     list.handleInput(':confirm');
   }, 'Back', list => {
@@ -2173,7 +2191,7 @@ test('participant search opens the selected breadcrumb and returns to the same r
   assert.match(screens[0].title, /Luna \[B\] › Settings › Model settings › Thinking level/);
   await h.menu(list => {
     list.handleInput('Luna remove');
-    assert.match(list.render(100).join('\n'), /> Luna \[B\] › Remove/);
+    assert.match(list.render(100).join('\n'), /→ Luna \[B\] › Remove/);
     list.handleInput(':confirm');
   }, 'Back');
   assert.equal(h.requests.length, 0);
@@ -3035,9 +3053,17 @@ test('participant menu connects two models and applies settings to the selected 
   assert.deepEqual(requests, []);
 });
 
+test('Add opens public instructions immediately after the name and saves them for that participant', async t => {
+  const h = setup(t, silent);
+  const screens = await h.menu('Add', 'local', 'one', 'Luna', 'Check each result.');
+  assert.ok(screens.some(s => s.title.startsWith('Luna [A]: Public instructions') && s.prefill === ''));
+  await h.command('status');
+  assert.match(h.notices.at(-1), /Check each result\./);
+});
+
 test('Connect offers optional names and retries invalid or duplicate names', async t => {
   const { menu, notices, command } = setup(t, silent);
-  await menu('Add', 'local', 'one', 'P', 'Luna', 'Add', 'local', 'two', 'luna', 'Sol');
+  await menu('Add', 'local', 'one', 'P', 'Luna', undefined, 'Add', 'local', 'two', 'luna', 'Sol');
   assert.match(notices.at(-1), /Connected.*Luna .*Sol/);
   await command('disconnect');
   await menu();
@@ -3164,6 +3190,22 @@ test('public memory rejects private questions, unapproved drafts, unknown submis
   assert.deepEqual(next.requests[0].earlierPublicInputs, ['selected-873']);
   assert.doesNotMatch(JSON.stringify(next.requests), /private-875|draft-871|unknown-874|off-branch-872|unshared Main history/);
   await next.fire('session_shutdown', { reason: 'quit' });
+});
+
+test('identical public replies bind names to distinct receipts without extra transcript entries', async t => {
+  const h = setup(t, () => 'identical');
+  const bindings = new Map();
+  h.ctx.sessionManager.bindParticipantDisplay = (receipt, label) => bindings.set(receipt, label);
+  await h.command('connect local/one local/two');
+  await h.command('name A Luna');
+  await h.command('name B Sol');
+  await h.submit('start');
+  await h.command('name B Nova');
+  assert.deepEqual(h.posts.map(p => bindings.get(p.submissionReceipt)), [
+    { actor: 'A', nickname: 'Luna' }, { actor: 'B', nickname: 'Sol' },
+  ]);
+  assert.deepEqual(h.posts.map(p => p.message.content), ['identical', 'identical']);
+  assert.ok(!h.entries.some(e => e.customType === 'narada:participant-publication-v1'));
 });
 
 test('queued identical publications: only consumed receipts survive, in consumption order', async t => {
@@ -3748,7 +3790,12 @@ test('restart cannot transfer grants to a different session, endpoint or missing
 });
 
 test('reload restores ordered settings without restoring private messages or overriding disconnect', async t => {
-  const h = setup(t, request => request.question ? 'private reply' : silent());
+  let privateInstructions;
+  const h = setup(t, (request, _, system) => {
+    if (!request.question) return silent();
+    privateInstructions = system;
+    return 'private reply';
+  });
   await h.command('connect local/two local/one');
   await h.command('name B Luna');
   await h.command('publication A approve');
@@ -3757,6 +3804,7 @@ test('reload restores ordered settings without restoring private messages or ove
   await h.command('context B exclude P');
   privateUI(h, 'private question');
   await h.dm('Luna');
+  assert.match(privateInstructions, /Do not infer public delivery or participation from private history/);
   await h.command('management on');
   await h.command('pause A');
   await h.command('pause B');

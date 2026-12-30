@@ -1,7 +1,10 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { viewText } from './participant-picker.js';
+import { sectionMenu, type MenuRow } from './section-menu.js';
 import { localTime, nextTime, stamp, type Timing } from './prompt-schedule.js';
 import type { Book, Job } from './scheduler.js';
+import { randomUUID } from 'node:crypto';
+import { audit, keys, pause, permissions, validateText } from './schedule-actions.js';
 
 type UI = ExtensionContext['ui'];
 const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -21,6 +24,7 @@ function describe(t: Timing) {
   return `Cron · ${t.cron}`;
 }
 function state(j: Job) {
+  if (j.locked) return 'Paused · Locked';
   if (j.retry) return 'Retry pending';
   if (j.start === 'sending') return 'Starting';
   if (j.start === 'running') return 'Running';
@@ -34,7 +38,7 @@ function state(j: Job) {
   return j.missed ? 'Review' : 'Complete';
 }
 function detail(j: Job) {
-  return `${j.name} · ${describe(j.timing)} · ${j.remaining ?? 'Unlimited'} runs left\n${state(j)} · ${zone}` +
+  return `${j.name} · ${describe(j.timing)} · ${j.remaining ?? 'Unlimited'} runs left\n${state(j)} · ${zone}\nCreated by ${j.creator} · ${j.id}` +
     (j.missed ? `\nMissed since ${stamp(j.missed)}${j.approved ? ' · Approved' : ''}` : '') +
     (j.start === 'unconfirmed' ? '\nCheck the chat first. Sending this prompt again can duplicate work.' : '') + `\n${preview(j.prompt)}`;
 }
@@ -96,12 +100,9 @@ async function draft(ui: UI, old?: Job): Promise<Job | undefined> {
   const input = await ui.input('Schedule name · Up to 48 characters', old?.name);
   const name = input === undefined ? undefined : input.trim() || old?.name;
   if (!name) return;
-  if (name.length > 48 || /[\x00-\x1f\x7f]/.test(name)) { ui.notify('Use a short name on one line.', 'error'); return; }
   const prompt = (await ui.editor('Prompt for Main · Plain text only', old?.prompt))?.trim();
   if (!prompt) return;
-  if (prompt.startsWith('/') || /[\x00-\x08\x0b-\x1f\x7f]/.test(prompt)) {
-    ui.notify('Use a plain prompt without slash commands or control characters.', 'error'); return;
-  }
+  try { validateText(name, prompt); } catch (error) { ui.notify(String(error), 'error'); return; }
   const t = await timing(ui);
   if (!t) return;
   let remaining: number | undefined = 1;
@@ -111,10 +112,10 @@ async function draft(ui: UI, old?: Job): Promise<Job | undefined> {
     remaining = choice === 'Until paused' ? undefined : await integer(ui, 'Number of runs', 10000);
     if (choice !== 'Until paused' && !remaining) return;
   }
-  const job = { name, prompt, timing: t, remaining, next: nextTime(t, Date.now()) };
+  const job: Job = { id: old?.id ?? randomUUID(), creator: old?.creator ?? 'Operator', name, prompt, timing: t, remaining, next: nextTime(t, Date.now()) };
   if (!job.next || !await ui.confirm(old ? 'Replace and enable this schedule?' : 'Enable this schedule?',
     `${detail(job)}\n${old ? 'This resets the run limit and clears pending and missed runs.\n' : ''}${warning}`)) return;
-  if (job.next <= Date.now()) { ui.notify('The start time has passed. Select a new time.', 'warning'); return; }
+  if (job.next! <= Date.now()) { ui.notify('The start time has passed. Select a new time.', 'warning'); return; }
   return job;
 }
 
@@ -122,14 +123,46 @@ export async function schedulerMenu(ui: UI, book: Book, valid: () => boolean, sa
   const jobs = book.jobs;
   while (valid()) {
     const missed = jobs.filter(j => j.missed && !j.approved);
-    const labels = jobs.map((j, i) => `${i + 1}. ${j.name} · ${state(j)}${j.missed && !j.approved ? ' · Missed' : ''} · ${describe(j.timing)}`);
+    const schedules = jobs.map((j, i): MenuRow => {
+      const label = `${i + 1}. ${j.name}`;
+      const detail = `${state(j)}${missed.includes(j) ? ' · Missed' : ''} · ${describe(j.timing)}`;
+      const status = missed.includes(j) || j.start === 'failed' || j.start === 'unconfirmed' ? 'attention'
+        : j.paused || j.locked ? 'paused' : j.next || j.approved || j.retry || j.start ? 'active' : 'complete';
+      return { section: 'Scheduled prompts', label, detail, status, value: `${label} · ${detail}` };
+    });
+    const labels = schedules.map(row => row.value!);
     const review = `Review missed runs (${missed.length})`;
-    const selected = await ui.select(`Scheduler · This chat · ${zone}\n${jobs.filter(j => !j.paused && (j.next || j.approved || j.retry)).length} active · ${jobs.filter(j => j.paused).length} paused · ${missed.length} missed`,
-      ['Add scheduled prompt', ...(missed.length ? [review] : []), ...labels, 'Execution history', 'How it works', 'Close']);
+    const selected = await sectionMenu(ui, `Scheduler · This chat · ${zone}\n${jobs.filter(j => !j.paused && (j.next || j.approved || j.retry)).length} active · ${jobs.filter(j => j.paused).length} paused · ${missed.length} missed`,
+      [{ label: 'Add scheduled prompt' }, ...(missed.length ? [{ label: review, status: 'attention' as const }] : []), ...schedules,
+        ...['Execution history', 'Main model permissions', 'Change history'].map(label => ({ label, section: 'Management' })),
+        { label: 'How it works', section: '' }, { label: 'Close', section: '' }]);
     if (!selected || selected === 'Close' || !valid()) return;
+    if (selected === 'Main model permissions') {
+      while (valid()) {
+        const choices = keys.map(key => `${key[0].toUpperCase()}${key.slice(1)} schedules: ${book.permissions?.[key] ? 'On' : 'Off'}`);
+        const choice = await ui.select('Main model permissions · This chat · Both authors', [...choices, 'Reset permissions', 'Back']);
+        if (!choice || choice === 'Back' || !valid()) break;
+        if (choice === 'Reset permissions') {
+          book.permissions = {};
+          audit(book, 'Operator', 'Reset permissions');
+        } else {
+          const key = keys[choices.indexOf(choice)];
+          const enabled = !book.permissions?.[key];
+          if (enabled && !await ui.confirm(`Allow Main to ${key} schedules?`, `${permissions[key]}\n${warning}`)) continue;
+          if (!valid()) return;
+          (book.permissions ??= {})[key] = enabled;
+          audit(book, 'Operator', `${key} permission ${enabled ? 'on' : 'off'}`);
+        }
+        if (!save()) return;
+      }
+      continue;
+    }
+    if (selected === 'Change history') {
+      await viewText(ui, 'Scheduler · Last 100 changes', book.changes?.join('\n') || 'No changes recorded.'); continue;
+    }
     if (selected === 'Add scheduled prompt') {
       const job = await draft(ui);
-      if (job && valid()) { jobs.push(job); if (save()) ui.notify(`${job.name} · ${state(job)}`, 'info'); }
+      if (job && valid()) { jobs.push(job); audit(book, 'Operator', 'Create and enable', job); if (save()) ui.notify(`${job.name} · ${state(job)}`, 'info'); }
       continue;
     }
     if (selected === 'Execution history') {
@@ -149,7 +182,7 @@ export async function schedulerMenu(ui: UI, book: Book, valid: () => boolean, sa
       const action = await ui.select(detail(job), ['View prompt',
         ...(job.retry ? ['Cancel retry'] : job.start === 'failed' && !job.paused && !job.approved ? ['Retry failed start'] : []),
         ...(job.missed ? [...(!job.paused && !job.approved && !job.retry ? ['Run missed prompt once'] : []), 'Dismiss missed runs'] : []),
-        ...(job.paused ? ['Resume'] : job.next || job.approved ? ['Pause'] : []), 'Edit schedule', 'Delete schedule', 'Back']);
+        ...(job.locked ? ['Unlock'] : [...(job.paused ? ['Resume', 'Lock'] : job.next || job.approved || job.retry ? ['Pause', 'Pause and lock'] : []), 'Edit schedule']), 'Delete schedule', 'Back']);
       if (!action || action === 'Back' || !valid()) break;
       if (action === 'View prompt') { await viewText(ui, job.name, job.prompt); continue; }
       if (action === 'Retry failed start') {
@@ -164,8 +197,11 @@ export async function schedulerMenu(ui: UI, book: Book, valid: () => boolean, sa
       } else if (action === 'Delete schedule') {
         if (!await ui.confirm(`Delete ${job.name}?`, 'This removes all pending and missed runs for this schedule.')) continue;
         jobs.splice(jobs.indexOf(job), 1);
-      } else if (action === 'Pause') {
-        job.paused = true; delete job.next; delete job.approved; delete job.retry;
+      } else if (action === 'Pause' || action === 'Pause and lock' || action === 'Lock') {
+        pause(job);
+        if (action !== 'Pause') job.locked = true;
+      } else if (action === 'Unlock') {
+        delete job.locked;
       } else if (action === 'Resume') {
         if (!await ui.confirm(`Resume ${job.name}?`, warning)) continue;
         job.next = nextTime(job.timing, Date.now()); delete job.paused;
@@ -176,6 +212,7 @@ export async function schedulerMenu(ui: UI, book: Book, valid: () => boolean, sa
       } else if (action === 'Dismiss missed runs') {
         delete job.missed; delete job.approved;
       }
+      audit(book, 'Operator', action, job);
       if (save()) ui.notify(`${job.name} · ${action} saved.`, 'info');
       break;
     }

@@ -161,7 +161,7 @@ export function instructionState(override?: Overrides, defaults?: Overrides) {
   return (override ?? defaults)?.instructions ? 'Custom' : 'None';
 }
 
-async function editInstructionText(ui: ExtensionContext['ui'], name: string, text: string) {
+export async function editInstructionText(ui: ExtensionContext['ui'], name: string, text: string) {
   const title = `${name}: Public instructions (4,000 characters maximum)`;
   let draft = text;
   while (true) {

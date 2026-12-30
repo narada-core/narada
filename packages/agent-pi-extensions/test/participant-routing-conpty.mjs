@@ -233,7 +233,9 @@ async function native() {
   await type('', 'Side participants disconnected');
   await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
   await type('', 'Enter or Esc to keep Luna');
-  await type('Nova', 'Nova [A] (local/first): allow');
+  await type('Nova', 'Nova [A]: Public instructions');
+  proc.write('\x1b');
+  await waitFor('Nova [A] (local/first): allow');
   await writeFile(join(root, 'objective.md'), 'sample-file-731');
   await type('/participants', 'Participants · 1/10 · Connected');
   await type('', '→ Publication: Automatic');
@@ -346,7 +348,7 @@ async function native() {
   // Published posts must not consume or replace a repeat iteration.
   await type('/repeat 2 repeat-probe-712', 'Repeat stopped: completed');
   const repeated = await waitFor('Native response received 20');
-  assert.match(repeated, /Published by \[A\] Nova[\s\S]*Side contribution 12[\s\S]*Published by \[A\] Nova[\s\S]*Side contribution 14/);
+  assert.match(repeated, /╭─ Published by \[A\] Nova[^\n]*\n(?:│[^\n]*\n)*│ Side contribution 12[\s\S]*╰─[\s\S]*╭─ Published by \[A\] Nova[^\n]*\n(?:│[^\n]*\n)*│ Side contribution 14/);
   assert.doesNotMatch(JSON.stringify(requests.slice(26)), /Published by \[A\]/);
   assert.deepEqual(requests.slice(26).map(r => r.model), ['probe', 'first', 'first', 'probe', 'probe', 'first', 'first', 'probe']);
   assert.match(JSON.stringify(requests[30].messages), /Side contribution 12/);
@@ -467,11 +469,11 @@ try {
     await type('60', '→ Set number of runs');
     await type('', 'Number of runs (1–10000)');
     await type('2', 'Enable this schedule?');
-    await type('', '1. Daily check · Next');
+    await type('', '● 1. Daily check');
     proc.write('\x1b[B');
     await type('', '→ View prompt');
     proc.write('\x1b[B');
-    await type('', '1. Daily check · Paused');
+    await type('', '○ 1. Daily check');
     proc.write('\x1b');
     await waitFor(screen => !screen.includes('→ Add scheduled prompt'));
     await type('/auto-compact', '→ This session: Inherit (35%)');
@@ -489,7 +491,9 @@ try {
   if (!paired && production && !live) {
     await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
     await type('', 'Name for A (');
-    await type('RestartProbe', 'RestartProbe [A]');
+    await type('RestartProbe', 'RestartProbe [A]: Public instructions');
+    proc.write('\x1b');
+    await waitFor('Connected to Main');
     const folder = join(agent, 'sessions');
     const sessions = (await readdir(folder)).filter(name => name.endsWith('.jsonl'));
     assert.equal(sessions.length, 1);
@@ -500,7 +504,8 @@ try {
     const before = requests.length;
     start('--session', join(folder, sessions[0]));
     await waitFor(primary.split('/').at(-1));
-    await type('/scheduler', '1. Daily check · Paused');
+    await waitFor(screen => /╭─ Published by \[A\] Nova[^\n]*\n(?:│[^\n]*\n)*│ Side contribution 16/.test(screen));
+    await type('/scheduler', '○ 1. Daily check');
     proc.write('\x1b');
     await waitFor(screen => !screen.includes('→ Add scheduled prompt'));
     console.log('PASS: scheduler creates a prompt and preserves pause across restart');
@@ -509,12 +514,12 @@ try {
     await waitFor('Configuration: Saved');
     await waitFor('Publishing');
     proc.write('\x1b[B'.repeat(5));
-    await waitFor('> Permissions');
+    await waitFor('→ Permissions');
     await type('', 'RestartProbe [A] · Files: Off');
     proc.write('\x1b[C');
     await waitFor('RestartProbe [A] · Tool results: Off');
     proc.write('\x1b');
-    await waitFor('> Permissions');
+    await waitFor('→ Permissions');
     assert.equal(requests.length, before);
     proc.write('\x1b');
     await waitFor(screen => !screen.includes('Participants · 1/10 · Connected'));
@@ -552,11 +557,11 @@ try {
       await type('1', '→ Set number of runs');
       await type('', 'Number of runs (1–10000)');
       await type('1', 'Enable this schedule?');
-      await type('', '2. Timed check · Next');
+      await type('', '● 2. Timed check');
       proc.write('\x1b');
       await waitFor(`Native response received ${modelIndex + 4}`, 1500);
       assert.match(JSON.stringify(requests.at(-1).messages.at(-1)), /Scheduled terminal probe/);
-      await type('/scheduler', '2. Timed check · Complete');
+      await type('/scheduler', '✓ 2. Timed check');
       console.log('PASS: scheduler sends a timed prompt to Main and stops at its limit');
     }
   }

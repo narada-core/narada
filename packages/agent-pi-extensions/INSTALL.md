@@ -1,4 +1,4 @@
-# Install Narada Pi 1.11.0-narada.3
+# Install Narada Pi 1.11.0-narada.4
 
 Instructions for the installation agent. Run the commands from the directory that contains this file. No Narada or Marici checkout is necessary.
 
@@ -20,7 +20,7 @@ Use GNU patch. If a tool is missing, report it before you change the machine. Do
 bash distribution/narada-pi install
 ```
 
-The installer checks the Pi source archive, applies three patches, installs the locked dependencies and tests the new release. Check for `Loaded 16 Narada extensions.`, five passing SDK tests and a `Selected` line. If installation fails, stop and report the error. Do not bypass the checks.
+The installer checks the Pi source archive, applies four patches, installs the locked dependencies and tests the new release. Check for `Loaded 16 Narada extensions.`, five passing SDK tests, two passing display tests and a `Selected` line. If installation fails, stop and report the error. Do not bypass the checks.
 
 ```bash
 launcher="${NARADA_PI_HOME:-$HOME/.narada-pi}/bin/narada-pi"
@@ -28,7 +28,7 @@ launcher="${NARADA_PI_HOME:-$HOME/.narada-pi}/bin/narada-pi"
 "$launcher" --version
 ```
 
-The selected release name starts with `1.11.0-narada.3-`. The Pi CLI reports the base version `1.11.0`. Both are correct. Report the selected release, launcher path and test results to the operator.
+The selected release name starts with `1.11.0-narada.4-`. The Pi CLI reports the base version `1.11.0`. Both are correct. Report the selected release, launcher path and test results to the operator.
 
 ## 3. Start Pi
 

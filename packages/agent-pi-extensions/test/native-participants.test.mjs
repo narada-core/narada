@@ -1,6 +1,7 @@
 import test from 'node:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import assert from 'node:assert/strict';
+import { stripVTControlCharacters } from 'node:util';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1839,8 +1840,16 @@ for (const trigger of [false, true]) {
     const render = h.renderers.get(byline.customType);
     const restored = session.getBranch().find(e => e.customType === byline.customType);
     const component = render(restored, {}, h.ui.theme);
-    assert.deepEqual(component.render(80), ['<accent>Published by [A] Luna</accent>']);
-    assert.deepEqual(component.render(3), ['<accent>[A]</accent>']);
+    const heading = stripVTControlCharacters(component.render(80)[0]);
+    assert.match(heading, /^━━ Published by \[A\] Luna ━+$/);
+    assert.equal(heading.length, 80);
+    assert.equal(stripVTControlCharacters(component.render(8)[0]), '[A] Luna');
+    assert.equal(stripVTControlCharacters(component.render(3)[0]), '[A]');
+    assert.equal(stripVTControlCharacters(component.render(1)[0]), 'A');
+    if (process.env.NO_COLOR === undefined) {
+      const colors = [...'ABCDEFGHIJ'].map(actor => render({ data: { actor } }, {}, h.ui.theme).render(80)[0].split('━━')[0]);
+      assert.equal(new Set(colors).size, 10);
+    }
     assert.equal(render({ data: { actor: 'O' } }, {}, h.ui.theme), undefined);
     assert.ok(!h.notices.some(s => s.includes(text)));
   });

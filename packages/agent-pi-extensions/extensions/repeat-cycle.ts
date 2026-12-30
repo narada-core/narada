@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
+export const MAX_ITERATIONS = 200;
 export const operatorEntry = 'narada:cycle-input-v1';
 const planEntry = 'narada:cycle-plan-v1';
 const progressEntry = 'narada:cycle-progress-v1';
@@ -44,7 +45,7 @@ export function latest(ctx: ExtensionContext): Snapshot | undefined {
     if (e.customType !== planEntry) continue;
     const plan = e.data as Snapshot;
     if (!plan || typeof plan.id !== 'string' || !Array.isArray(plan.prompts) || !plan.prompts.length ||
-      !plan.prompts.every(eligible) || !Number.isInteger(plan.total) || plan.total < 1 || plan.total > 200 ||
+      !plan.prompts.every(eligible) || !Number.isInteger(plan.total) || plan.total < 1 || plan.total > MAX_ITERATIONS ||
       plan.total % plan.prompts.length || typeof plan.notify !== 'boolean' || !Number.isInteger(plan.compactEvery) ||
       plan.compactEvery < 0 || plan.compactEvery > 200) return;
     const { completed, closed } = progress?.id === plan.id ? progress : plan;
@@ -95,18 +96,30 @@ export async function preview(ctx: ExtensionContext, plan: Plan, action: 'Start'
     ctx.ui.notify('Open an interactive chat to review the cycle or use --yes to skip review.', 'warning');
     return false;
   }
-  const title = `${plan.prompts.length} prompts × ${plan.total / plan.prompts.length} cycles · ${completed}/${plan.total} completed` +
-    (completed < plan.total ? `\n${position(plan, completed)}` : '') +
-    (plan.compactEvery ? ` · Compact every ${plan.compactEvery}` : '') + (plan.notify ? ' · Notify' : '') +
-    (action === 'Resume' ? '\nCheck the chat. The interrupted prompt can run again.' : '') +
-    (replacing ? '\nThis replaces the active run.' : '');
+  const count = plan.prompts.length;
+  const max = Math.floor(MAX_ITERATIONS / count);
   while (true) {
+    const cycles = plan.total / count;
+    const change = `Number of cycles: ${cycles}`;
+    const title = `${count} prompt${count === 1 ? '' : 's'} × ${cycles} cycle${cycles === 1 ? '' : 's'} · ${completed}/${plan.total} completed` +
+      (completed < plan.total ? `\n${position(plan, completed)}` : '') +
+      (plan.compactEvery ? ` · Compact every ${plan.compactEvery}` : '') + (plan.notify ? ' · Notify' : '') +
+      (action === 'Resume' ? '\nCheck the chat. The interrupted prompt can run again.' : '') +
+      (replacing ? '\nThis replaces the active run.' : '');
     const rows = promptRows(plan.prompts);
     const exit = action === 'Status' ? 'Close' : 'Cancel';
     const choice = await ctx.ui.select(`${title}\nSelect a prompt to ${action === 'Start' ? 'review or edit' : 'review'} it.${action === 'Start' ? ' Select Start below the prompts to run.' : ''}`,
-      [...rows, ...(action === 'Status' ? [] : [action]), exit]);
+      [...rows, ...(action === 'Start' ? [change] : []), ...(action === 'Status' ? [] : [action]), exit]);
     if (!choice || choice === exit) return false;
     if (choice === action) return true;
+    if (action === 'Start' && choice === change) {
+      const value = (await ctx.ui.input(`Number of cycles for this run (1–${max})`, String(cycles)))?.trim();
+      if (value === undefined) continue;
+      const next = Number(value);
+      if (/^\d+$/.test(value) && next >= 1 && next <= max) plan.total = count * next;
+      else ctx.ui.notify(`Enter a whole number from 1 to ${max}.`, 'warning');
+      continue;
+    }
     const index = rows.indexOf(choice);
     if (index < 0) return false;
     const text = await ctx.ui.editor(`Prompt ${index + 1}${action === 'Start' ? ' · Edit for this cycle only' : ' · Changes are not saved'}`, plan.prompts[index]);

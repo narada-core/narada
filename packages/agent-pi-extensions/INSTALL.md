@@ -1,4 +1,4 @@
-# Install Narada Pi 1.11.0-narada.4
+# Install Narada Pi 1.11.0-narada.5
 
 Instructions for the installation agent. Run the commands from the directory that contains this file. No Narada or Marici checkout is necessary.
 
@@ -28,7 +28,7 @@ launcher="${NARADA_PI_HOME:-$HOME/.narada-pi}/bin/narada-pi"
 "$launcher" --version
 ```
 
-The selected release name starts with `1.11.0-narada.4-`. The Pi CLI reports the base version `1.11.0`. Both are correct. Report the selected release, launcher path and test results to the operator.
+The selected release name starts with `1.11.0-narada.5-`. The Pi CLI reports the base version `1.11.0`. Both are correct. Report the selected release, launcher path and test results to the operator.
 
 ## 3. Start Pi
 

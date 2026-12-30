@@ -14,7 +14,8 @@ const live = process.argv[4] === '--live';
 const idleOnly = process.argv[4] === '--idle-only';
 const idle = fileURLToPath(new URL('../extensions/idle-compaction.ts', import.meta.url));
 const paired = process.argv[4] === '--equivalence';
-const production = live || paired || process.argv[4] === '--participants';
+const stockDisplay = process.argv[4] === '--stock-display';
+const production = live || paired || stockDisplay || process.argv[4] === '--participants';
 const pair = paired ? (await import('./participant-equivalence.mjs')).comparison() : undefined;
 const clock = fileURLToPath(new URL('./fixtures/participant-clock.cjs', import.meta.url));
 const [primary, side] = live ? process.argv.slice(5) : ['local/probe', 'local/first'];
@@ -41,12 +42,12 @@ const server = createServer(async (req, res) => {
   const { model } = request;
   const n = requests.filter(r => r.model === model).length;
   const direct = production && model === 'first' && !request.tools?.length;
-  const content = direct ? 'private-answer-712' : model === 'probe' ? `Native response received ${n}` : `Side contribution ${n}`;
+  const content = stockDisplay && model !== 'probe' ? `Reply from ${model}` : direct ? 'private-answer-712' : model === 'probe' ? `Native response received ${n}` : `Side contribution ${n}`;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const midTurn = production && model === 'probe' && request.messages.at(-1).role === 'user' && JSON.stringify(request.messages.at(-1).content).includes('mid-turn-test') && request.tools?.length > 0;
   const list = model === 'probe' && (n === 7 || midTurn);
   const manage = production && model === 'probe' && n === 10;
-  const participant = production && model === 'first' && !direct;
+  const participant = stockDisplay ? model !== 'probe' : production && model === 'first' && !direct;
   const reading = participant && request.messages.at(-1).role !== 'tool' && request.tools.some(tool => tool.function.name === 'read');
   const call = reading ? { name: 'read', arguments: '{"path":"objective.md"}' } : participant ? { name: 'publish', arguments: JSON.stringify({ text: content }) } : manage ? { name: 'manage_participants', arguments: '{"command":"status"}' } : { name: 'ls', arguments: '{"path":"samples"}' };
   const response = list || manage || participant ? { role: 'assistant', content: participant ? null : manage ? 'Pausing.' : 'Listing the sample.', tool_calls: [{ index: 0, id: `call${n}`, type: 'function', function: call }] } : { role: 'assistant', content };
@@ -99,7 +100,8 @@ async function idleMenu() {
   console.log(`PASS: idle compaction menu ${idleOnly ? 'without' : 'with'} participants`);
 }
 async function native() {
-  if (live) await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
+  if (stockDisplay) await type('/participants connect local/first local/second local/third', 'Connect side participants to native Pi?');
+  else if (live) await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
   else {
     await type('/participants', 'Participants · 0/10 · Disconnected');
     proc.write('\t');
@@ -108,6 +110,26 @@ async function native() {
     await type('', 'Connect side participants to native Pi?');
   }
   await type('', 'Name for A (');
+  if (stockDisplay) {
+    await type('', 'Name for B (');
+    await type('', 'Name for C (');
+    await type('', 'Connected to Main');
+    await type('/participants name A Luna', 'Participant A: Luna');
+    const screen = await type('Review this', s => ['first', 'second', 'third'].every(m => s.includes(`Reply from ${m}`)));
+    function checkPairs(view) {
+      assert.match(view, /━━ Published by \[A\] Luna ━+\s+Reply from first/);
+      assert.match(view, /━━ Published by \[B\] ━+\s+Reply from second/);
+      assert.match(view, /━━ Published by \[C\] ━+\s+Reply from third/);
+      assert.equal(view.match(/Reply from /g)?.length, 3);
+    }
+    checkPairs(screen);
+    await waitFor('Native response received 2');
+    const main = requests.filter(r => r.model === 'probe').at(-1);
+    assert.doesNotMatch(JSON.stringify(main.messages), /Published by|narada:participant-post/);
+    assert.ok(main.messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes('Reply from')));
+    console.log('PASS: standard Pi displays three adjacent author/reply pairs and submits only reply text');
+    return checkPairs;
+  }
   await type('', live ? 'Connected to Main' : 'Participants · 1/10 · Connected');
   if (live) {
     const nickname = side.split(/[-/]/).at(-1);
@@ -433,7 +455,7 @@ try {
     await writeFile(join(root, 'samples', '99-hidden'), '');
   }
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const local = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local', models: [{ id: 'probe', contextWindow: 128000 }, { id: 'first' }, ...(paired ? [{ id: 'second' }] : [])] };
+  const local = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local', models: [{ id: 'probe', contextWindow: 128000 }, { id: 'first' }, ...(stockDisplay ? [{ id: 'second' }, { id: 'third' }] : paired ? [{ id: 'second' }] : [])] };
   await writeFile(join(agent, 'models.json'), JSON.stringify({ providers: { local } }));
   await writeFile(join(agent, 'settings.json'), JSON.stringify({ radiusIntroShown: true, quietStartup: true, ...(paired && { compaction: { keepRecentTokens: 1 } }) }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(systemroot|windir|comspec|path|pathext|temp|tmp|userprofile|appdata|localappdata)$/i.test(k)));
@@ -459,7 +481,7 @@ try {
         term.reset();
       },
     });
-  } else if (production && !live) {
+  } else if (production && !live && !stockDisplay) {
     await type('/scheduler', '→ Add scheduled prompt');
     await type('', 'Schedule name');
     await type('Daily check', 'Prompt for Main');
@@ -486,9 +508,21 @@ try {
     await waitFor(screen => !screen.includes('→ This session: 45%'));
     console.log('PASS: automatic compaction menu');
   }
-  if (!paired && (idleOnly || (production && !live))) await idleMenu();
-  if (!paired && production) await native(); else if (!paired && !idleOnly) await routingProbe();
-  if (!paired && production && !live) {
+  if (!paired && !stockDisplay && (idleOnly || (production && !live))) await idleMenu();
+  if (stockDisplay) {
+    const checkPairs = await native();
+    const folder = join(agent, 'sessions');
+    const sessions = (await readdir(folder)).filter(name => name.endsWith('.jsonl'));
+    assert.equal(sessions.length, 1);
+    proc.kill();
+    for (let i = 0; i < 100 && !exited; i++) await sleep(50);
+    assert.ok(exited);
+    term.reset();
+    start('--session', join(folder, sessions[0]));
+    checkPairs(await waitFor(s => (s.match(/Reply from /g) ?? []).length === 3));
+    console.log('PASS: three author/reply pairs after restart');
+  } else if (!paired && production) await native(); else if (!paired && !idleOnly) await routingProbe();
+  if (!paired && production && !live && !stockDisplay) {
     await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
     await type('', 'Name for A (');
     await type('RestartProbe', 'RestartProbe [A]: Public instructions');

@@ -371,7 +371,7 @@ test('cancel review without dispatch, then open the saved plan in a different ch
   const answers = ['Test sequence', '3'];
   h.context.ui.input = () => answers.shift();
   h.context.ui.select = (_, rows) => {
-    if (rows.includes('Start')) assert.deepEqual(rows, ['1. valid', 'Start', 'Cancel']);
+    if (rows.includes('Start')) assert.deepEqual(rows, ['1. valid', 'Number of cycles: 3', 'Start', 'Cancel']);
     return steps.shift();
   };
   await h.command('cycle');
@@ -390,6 +390,29 @@ test('cancel review without dispatch, then open the saved plan in a different ch
   await other.command('cycle');
   for (let i = 0; i < 3; i++) await completeIteration(other, 'done');
   assert.deepEqual(other.sent, ['valid', 'valid', 'valid']);
+});
+
+test('review changes the cycle count for the whole sequence before starting', async () => {
+  const h = cycleSession();
+  for (const prompt of ['first', 'second', 'third']) await h.input(prompt);
+  const answers = ['67', '1.5', undefined, '2'];
+  h.context.ui.input = title => {
+    assert.match(title, /1–66/);
+    return answers.shift();
+  };
+  h.context.ui.select = (title, rows) => {
+    assert.deepEqual(h.sent, []);
+    if (answers.length) {
+      assert.ok(rows.includes('Number of cycles: 1'));
+      return 'Number of cycles: 1';
+    }
+    assert.match(title, /3 prompts × 2 cycles · 0\/6 completed/);
+    assert.ok(rows.includes('Number of cycles: 2'));
+    return 'Start';
+  };
+  await h.command('cycle', '3 1');
+  for (let i = 0; i < 6; i++) await completeIteration(h, 'done');
+  assert.deepEqual(h.sent, ['first', 'second', 'third', 'first', 'second', 'third']);
 });
 
 test('a failed sequence save reports the problem and never starts a run', async t => {

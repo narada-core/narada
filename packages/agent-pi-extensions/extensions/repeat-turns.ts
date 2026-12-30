@@ -3,7 +3,7 @@ import { newSequence, pickSequence, storeSequence, type Sequence } from './repea
 import { getAgentDir, buildSessionContext, DEFAULT_COMPACTION_SETTINGS, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { checkpoint, composeSequence, eligible, latest, operatorEntry, position, preview, savePlan, selectPrompts, type Plan, type Snapshot } from './repeat-cycle.js';
+import { MAX_ITERATIONS, checkpoint, composeSequence, eligible, latest, operatorEntry, position, preview, savePlan, selectPrompts, type Plan, type Snapshot } from './repeat-cycle.js';
 
 // Identity follows the actual dispatch across Pi's async preflight. No tag
 // goes into the prompt, history, or provider body.
@@ -79,7 +79,6 @@ type MariciInboxPollRequest = {
 };
 
 const ENTRY_TYPE = "repeat-turns-state";
-const MAX_ITERATIONS = 200;
 const STOP_MARKER = "[REPEAT_STOP]";
 const MAX_SNAPSHOT_CHARS = 40_000;
 const INBOX_POLL_TIMEOUT_MS = 30_000;

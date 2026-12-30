@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { Type } from 'typebox';
 import { join, resolve } from 'node:path';
-import { CustomEditor, getAgentDir, type convertToLlm, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { CustomEditor, getMarkdownTheme, getAgentDir, type convertToLlm, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { RepeatDispatch } from './repeat-turns.js';
 import { executionEvidence, observeTools, renderedExchange, type MainText } from './participant-rendered.js';
 import { publicMemory, type PublicFact } from './participant-memory.js';
@@ -16,6 +16,7 @@ import { participantProgress } from './participant-progress.js';
 import { participantSessions } from './participant-sessions.js';
 import { participantFiles, publicReadNotice, type Choice, type Block } from './participant-files.js';
 import { stripVTControlCharacters } from 'node:util';
+import { loadTui } from './section-menu.js';
 import { permissions, permissionKeys, legacyPermissions, permissionReport, isPermission, instructionChange, settingChange, type Permission } from './participant-management.js';
 import { settingPaths, autoReplyWarning, editField, editInstructions, editInstructionText, editSettings, effective, instructionState, modelLimits, saveParticipantConfig, sessionDefaults, validateOverrides, type Defaults, type Overrides } from './participant-settings.js';
 
@@ -158,7 +159,9 @@ async function pickCommand(ctx: ExtensionContext, title: string, menu: Menu, nam
   }
 }
 
-type BindDisplay = (receipt: object) => void;
+const postType = 'narada:participant-post-v2';
+type Byline = { actor: string; nickname?: string };
+type BindDisplay = ((receipt: object) => void) | Byline;
 type Submit = (text: string, current: () => boolean, author?: string, signal?: AbortSignal, bindDisplay?: BindDisplay) => void;
 type Origin = { author?: string; unverified: boolean };
 const deliveryNotice = 'Each public post goes to Main as user input. Verified posts use the delivery rules for their author. Participants with peer restrictions do not receive unverified extension input directly. Main can still quote it. It can start a paid turn or steer an active turn and can lead to tool use. This also applies to repeat runs. Use approval or deny publication to prevent automatic submission.';
@@ -439,13 +442,14 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         bindParticipantDisplay?(receipt: object, data: typeof display): void;
       };
       const bind = manager.bindParticipantDisplay;
-      if (!bind) {
+      const inline = !bind && ctx.hasUI && ctx.mode === 'tui' && typeof pi.registerMessageRenderer === 'function';
+      if (!bind && !inline) {
         try { pi.appendEntry(publicationType, display); }
         catch { notify(name(actor)); }
       }
       const signal = interruptions.get(actor)!.signal;
       submit(text, () => current() && !signal.aborted, actor, signal,
-        bind && (receipt => bind.call(manager, receipt, display)));
+        inline ? display : bind && (receipt => bind.call(manager, receipt, display)));
     }
     const publicRequests = new Map<string, Promise<void>>();
     function nickname(actor: string) {
@@ -1213,16 +1217,38 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   let mainRequest = 0;
   let completedSilently = false;
   registerUsage(pi);
-  pi.registerEntryRenderer<{ actor: string; nickname?: string }>(publicationType, (entry, _, theme) => {
-    const { actor, nickname } = entry.data ?? {};
+  // Old sessions have separate publication entries. New stock TUI posts carry
+  // the author and body in one queue item, including on session replay.
+  let tui: Awaited<ReturnType<typeof loadTui>> | undefined;
+  const stockPosts = new WeakMap<object, { owner: NonNullable<typeof active>; epoch: number; text: string }>();
+  const palette = [39, 171, 42, 214, 75, 203, 44, 141, 178, 112];
+  let measure = (s: string) => s.replace(/[^\x00-\x7f]/g, 'xx').length;
+  function heading(data?: Byline) {
+    const { actor, nickname } = data ?? {};
     if (typeof actor !== 'string' || !/^[A-J]$/.test(actor)) return undefined;
-    const label = `Published by [${actor}]`;
-    const full = validName(nickname) ? `${label} ${nickname}` : label;
+    const id = `[${actor}]`;
+    const short = validName(nickname) ? `${id} ${nickname}` : id;
+    const full = `Published by ${short}`;
+    const color = palette[actor.charCodeAt(0) - 65];
+    const paint = (s: string, weight: number) => process.env.NO_COLOR !== undefined ? s : `\x1b[${weight};38;5;${color}m${s}\x1b[39;22m`;
     return { invalidate() {}, render(width: number) {
-      // Allow two cells per nickname character, including wide scripts.
-      const line = width >= label.length + 2 * (full.length - label.length) ? full
-        : width >= label.length ? label : `[${actor}]`.slice(0, width);
-      return width > 0 ? [theme.fg('accent', line)] : [];
+      if (width < 1) return [];
+      if (width < 3) return [paint(actor, 1)];
+      const label = measure(full) + 4 <= width ? full : measure(short) <= width ? short : id;
+      const spare = width - measure(label);
+      if (spare < 4) return [paint(label, 1)];
+      return [paint('━━ ', 2) + paint(label, 1) + paint(' ' + '━'.repeat(spare - 4), 2)];
+    } };
+  }
+  pi.registerEntryRenderer<Byline>(publicationType, entry => heading(entry.data));
+  pi.registerMessageRenderer?.<Byline>(postType, (message, options, theme) => {
+    const title = heading(message.details);
+    if (!tui || !title || typeof message.content !== 'string') return;
+    const body = new tui.Markdown(message.content, options.outputPad ?? 1, 0, getMarkdownTheme(), {
+      color: (text: string) => theme.fg('userMessageText', text), bgColor: (text: string) => theme.bg('userMessageBg', text),
+    }, { preserveOrderedListMarkers: true, preserveBackslashEscapes: true });
+    return { invalidate() { body.invalidate(); }, render(width) {
+      return [...title.render(width), ...body.render(width)];
     } };
   });
   // Interactive Pi holds input outside AgentSession during compaction. The
@@ -1237,6 +1263,15 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   function handoff(text: string, current: () => boolean, author?: string, signal?: AbortSignal, bindDisplay?: BindDisplay) {
     const generation = held;
     const valid = () => generation === held && current();
+    if (typeof bindDisplay === 'object') {
+      if (!active || active.address(text, { unverified: true })) return;
+      // Only this exact live submission can start a round. Display metadata
+      // is not a delivery receipt and cannot grant access to restricted peers.
+      stockPosts.set(bindDisplay, { owner: active, epoch: active.epoch, text });
+      pi.sendMessage({ customType: postType, content: text, details: bindDisplay, display: true },
+        { triggerTurn: true, deliverAs: 'steer' });
+      return;
+    }
     const options = { deliverAs: 'steer' as const, expandPromptTemplates: false,
       ...(nativeCompaction && { compactionCurrent: valid }),
       onSubmission(receipt: object, outcome?: Promise<string>, withdraw?: () => void) {
@@ -1304,7 +1339,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   function projectLegacy(messages: Parameters<typeof convertToLlm>[0]) {
     let changed = false;
     for (const [i, message] of messages.entries()) {
-      if (message.role !== 'custom' || !['participant', 'operator'].includes(message.customType)) continue;
+      if (message.role !== 'custom' || !['participant', 'operator', postType].includes(message.customType)) continue;
       const text = message.customType === 'participant' ? legacyText(message) : message.content;
       if (typeof text !== 'string') continue;
       messages[i] = { role: 'user', content: [{ type: 'text', text }], timestamp: message.timestamp };
@@ -1330,8 +1365,8 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     // Pi keeps a reference to this array. Replace elements, not saved entries.
     const entries = preparation.entriesToSummarize;
     for (const [i, entry] of entries.entries()) {
-      if (entry.type !== 'custom_message' || entry.customType !== 'participant') continue;
-      const content = legacyText(entry);
+      if (entry.type !== 'custom_message' || !['participant', postType].includes(entry.customType)) continue;
+      const content = entry.customType === postType ? entry.content : legacyText(entry);
       if (content !== undefined) entries[i] = { ...entry, content, details: undefined };
     }
     return undefined;
@@ -1553,6 +1588,10 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   });
   pi.on('session_start', async (event, ctx) => {
     for (const unsubscribe of idleListeners.splice(0)) unsubscribe();
+    if (ctx.hasUI && ctx.mode === 'tui') {
+      tui = await loadTui();
+      measure = tui.visibleWidth;
+    }
     if (ctx.hasUI && ctx.mode === 'tui' && ctx.ui.setEditorComponent) {
       const previous = ctx.ui.getEditorComponent?.();
       ctx.ui.setEditorComponent((tui, theme, keys) => {
@@ -1703,12 +1742,18 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     const entry = receipt && accepted.get(receipt);
     if (receipt) accepted.delete(receipt);
     const consent = user && (receipt ? entry && entry.owner === active && entry.text === event.prompt : inputs.has(event.prompt));
-    const input = user && consent ? event.prompt : undefined;
+    const message = event.messageType === 'custom' ? event.message : undefined;
+    const details = message?.customType === postType ? message.details : undefined;
+    const key = details && typeof details === 'object' ? details : undefined;
+    const post = key && stockPosts.get(key);
+    if (key) stockPosts.delete(key);
+    const stock = post && post.owner === active && message?.content === post.text ? post : undefined;
+    const input = user && consent ? event.prompt : stock?.text;
     if (!receipt) inputs.clear();
     const dispatch = pendingRepeat?.current() && pendingRepeat.owns() ? pendingRepeat : undefined;
     if (dispatch) pendingRepeat = undefined;
-    turnEpoch = entry?.epoch ?? preflightEpoch;
-    turnOrigin = entry?.origin ?? { unverified: unverifiedInput };
+    turnEpoch = stock?.epoch ?? entry?.epoch ?? preflightEpoch;
+    turnOrigin = entry?.origin ?? { unverified: !!stock || unverifiedInput };
     if (input) active?.prepareMain(!dispatch && (!!turnOrigin.author || turnOrigin.unverified));
     const round = input && (dispatch ? !!dispatch.prompt : active?.nextRound());
     settleMain = input && !round && !dispatch ? active?.mainOnly(input, turnOrigin, turnEpoch) : undefined;

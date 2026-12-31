@@ -15,6 +15,7 @@
   ],
   "pi": {
     "extensions": [
+      "./extensions/readiness.ts",
       "./extensions/repeat-turns.ts",
       "./extensions/auto-response.ts",
       "./extensions/command-visibility.ts",

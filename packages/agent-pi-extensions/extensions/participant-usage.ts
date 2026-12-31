@@ -140,7 +140,9 @@ export function publicFailure(reply: Awaited<ReturnType<Completion>>) {
   if (reply.stopReason === 'stop' || reply.stopReason === 'toolUse') return;
   if (reply.stopReason === 'length') return 'output limit reached';
   if (reply.stopReason === 'aborted') return 'request cancelled';
-  const message = reply.errorMessage ?? '';
+  return providerFailure(reply.errorMessage ?? '');
+}
+export function providerFailure(message: string) {
   if (/rate.limit|too many requests|usage limit|quota exceeded|\b429\b/i.test(message)) return 'provider usage limit';
   if (/unauthorized|invalid.api.key|token expired|\b401\b/i.test(message)) return 'authentication error';
   if (/context.length|context window|too many tokens/i.test(message)) return 'context limit reached';

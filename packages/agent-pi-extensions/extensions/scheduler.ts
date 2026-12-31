@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { advance, stamp, type Timing } from './prompt-schedule.js';
 import { schedulerMenu } from './scheduler-menu.js';
+import { readiness } from './readiness-client.js';
 
 export type Job = {
   id?: string; creator?: 'Main' | 'Operator'; locked?: boolean;
@@ -56,6 +57,7 @@ function store(path: string) {
 }
 
 export default function register(pi: ExtensionAPI, dir = join(getAgentDir(), 'scheduler')) {
+  const gate = readiness(pi, 'Schedule');
   let active: ReturnType<typeof start> | undefined;
   function start(ctx: ExtensionContext) {
     const session = ctx.sessionManager.getSessionId();
@@ -79,6 +81,7 @@ export default function register(pi: ExtensionAPI, dir = join(getAgentDir(), 'sc
     }
     function stop() {
       stopped = true;
+      gate.cancel();
       clearInterval(timer);
       ui.setStatus('scheduler', undefined);
     }
@@ -108,12 +111,14 @@ export default function register(pi: ExtensionAPI, dir = join(getAgentDir(), 'sc
       }
       const priority = (j: Job) => j.retry ? 0 : (j.approved ? j.missed : j.next) ?? 0;
       const job = book.jobs.filter(j => due(j, now)).sort((a, b) => priority(a) - priority(b))[0];
-      if (!job) return;
+      if (!job) return gate.cancel();
       status();
-      if (busy || participants || compacting || !ctx.isIdle() || ctx.hasPendingMessages() || ui.getEditorText().trim()) return;
+      if (!gate.ready(ctx, !!participants || compacting) || busy || ui.getEditorText().trim()) return;
       let repeating = false;
       pi.events.emit('narada:scheduler-check', () => { repeating = true; });
       if (repeating || !valid()) return;
+      const release = gate.reserve(ctx);
+      if (!release) return;
       // Reserve this occurrence before handing it to Pi. Never retry an uncertain send.
       // A manual retry replaces a failed attempt. Do not debit a second scheduled run.
       const retry = job.retry;
@@ -127,13 +132,14 @@ export default function register(pi: ExtensionAPI, dir = join(getAgentDir(), 'sc
       const label = `${stamp(now)} · ${job.name}${retry ? ' · Manual retry' : ''}`;
       book.history.unshift(`${label} · Dispatch attempted`);
       book.history.length = Math.min(100, book.history.length);
-      if (!save()) return;
+      if (!save()) return release();
       busy = true;
       dispatch = { label, job, time: now, started: false };
       arm();
       try { pi.sendUserMessage(job.prompt); }
       catch {
         if (dispatch.started) return;
+        release();
         busy = false; dispatch = undefined;
         job.start = 'failed';
         book.history[0] = `${label} · Failed to start`;
@@ -144,6 +150,7 @@ export default function register(pi: ExtensionAPI, dir = join(getAgentDir(), 'sc
     function arm() {
       clearInterval(timer);
       status();
+      if (!book.jobs.some(j => due(j, Date.now()))) gate.cancel();
       if (!dispatch && !book.jobs.some(j => j.next !== undefined || j.approved || j.retry)) return;
       timer = setInterval(() => {
         try { tick(); } catch { stop(); ui.notify('Scheduler stopped. Check the schedules before you reload Pi.', 'error'); }

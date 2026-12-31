@@ -4,11 +4,11 @@ import type { CallDiagnostic } from './participant-usage.js';
 
 const key = 'narada:participant-round';
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-const outcomes = { completed: 'replied', failed: 'failed', abandoned: 'cancelled', silent: 'silent', 'timed out': 'timed out' };
+const outcomes = { completed: 'replied', failed: 'failed', abandoned: 'cancelled', silent: 'silent', 'timed out': 'timed out', 'compaction timed out': 'compaction timed out' };
 const reasons = { declined: 'silent', empty: 'silent', held: 'draft pending', denied: 'blocked', discarded: 'discarded' };
 
 // UI only. A late Main settlement must not overwrite a newer round.
-export function participantProgress(ctx: ExtensionContext, current: () => boolean, display: (actor: string) => string) {
+export function participantProgress(ctx: ExtensionContext, current: () => boolean, display: (actor: string) => string, persistent = () => true) {
   const { ui } = ctx;
   const lines = new Map<number, { text: string; running: boolean }>();
   let latest = 0;
@@ -22,6 +22,7 @@ export function participantProgress(ctx: ExtensionContext, current: () => boolea
   }
   const create = () => roundProgress(ctx, current, display, (id, line, running = false) => {
     if (id !== latest && !lines.has(id)) return;
+    if (!persistent() && !running) line = undefined;
     if (line) lines.set(id, { text: line, running }); else lines.delete(id);
     paint();
   });
@@ -58,6 +59,7 @@ function roundProgress(ctx: ExtensionContext, current: () => boolean, display: (
   const { ui } = ctx;
   const states = new Map<string, string>();
   const calls = new Map<string, CallDiagnostic>();
+  const starts = new Map<string, number>();
   const failures = new Map<string, string>();
   function detail(actor: string, state: string) {
     if (state === 'running') return '';
@@ -85,7 +87,8 @@ function roundProgress(ctx: ExtensionContext, current: () => boolean, display: (
   function render() {
     const fg = ui.theme.fg.bind(ui.theme);
     const elapsed = Math.max(0, performance.now() - started);
-    const parts = [fg(phase === 'complete' ? 'success' : 'accent', `Round ${number}${phase ? ' ' + phase : ''}`)];
+    const heading = `Round ${number}${phase ? ' ' + phase : ''}`;
+    const parts = [phase === 'complete' ? heading : fg('accent', heading)];
     if (main) parts.push(main);
     if (phase === 'complete' && runs && silent === runs) {
       parts.push('All participants silent');
@@ -96,12 +99,15 @@ function roundProgress(ctx: ExtensionContext, current: () => boolean, display: (
     }
     else if (phase === 'complete' && !runs && !main) parts.push('No scheduled turns');
     else for (const [actor, state] of states) {
-      const color = state === 'running' ? 'accent' : state === 'replied' ? 'success' : state === 'draft pending' ? 'warning'
-        : ['failed', 'timed out', 'cancelled'].includes(state) ? 'error' : 'muted';
-      const text = state === 'running' ? `${frames[Math.floor(elapsed / 150) % frames.length]} running ${Math.floor(elapsed / 1000)}s` : state;
+      const color = state === 'running' ? 'accent' : state === 'draft pending' ? 'warning'
+        : ['failed', 'timed out', 'compaction timed out', 'cancelled'].includes(state) ? 'error' : 'muted';
+      const text = state === 'running' ? `${frames[Math.floor(elapsed / 150) % frames.length]} running ${Math.floor((performance.now() - (starts.get(actor) ?? started)) / 1000)}s` : state;
       const partial = calls.get(actor)?.stop === 'length' && (state === 'replied' || state === 'draft pending');
       const label = partial ? `Output limit reached · Report ${state === 'replied' ? 'path published' : 'pending review'}` : text;
-      parts.push(fg(partial ? 'warning' : color, `${display(actor)} ${label}${detail(actor, state)}`));
+      const summary = `${display(actor)} ${label}`;
+      const details = detail(actor, state);
+      if (state === 'replied' && !partial) parts.push(summary + (details ? fg('muted', details) : ''));
+      else parts.push(fg(partial ? 'warning' : color, summary + details));
     }
     if (remaining && (!phase || (phase === 'complete' && !main && replied()))) {
       parts.push(fg('muted', `${remaining} automatic side round${remaining === 1 ? '' : 's'} available`));
@@ -122,6 +128,7 @@ function roundProgress(ctx: ExtensionContext, current: () => boolean, display: (
     failed(actor: string, reason: string) { failures.set(actor, reason); },
     progress(event: RunProgress) {
       if (event.state === 'running') {
+        starts.set(event.actor, performance.now());
         calls.delete(event.actor);
         failures.delete(event.actor);
         for (const [id, state] of states) if (state === 'queued') states.delete(id);

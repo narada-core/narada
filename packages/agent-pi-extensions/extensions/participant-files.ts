@@ -1,4 +1,5 @@
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
+import type { StartActivity } from '../communication/scheduler.js';
 import type { Channel, PublicRecall, Sessions } from './participant-sessions.js';
 import type { Meter } from './participant-usage.js';
 import { createReadTool, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
@@ -77,7 +78,7 @@ export function participantFiles(pi: ExtensionAPI, ctx: ExtensionContext, curren
       changed();
       return true;
     },
-    async request(actor: string, model: Choice, systemPrompt: string, tools: NonNullable<Prompt['tools']>, content: string, signal: AbortSignal, operatorInput: boolean, meter: Meter, settings: Settings, channel: Channel, accept: (reply: Awaited<ReturnType<Completion>>) => boolean, sharedResults?: () => Record<number, string>, recall?: PublicRecall, report?: string) {
+    async request(actor: string, model: Choice, systemPrompt: string, tools: NonNullable<Prompt['tools']>, content: string, signal: AbortSignal, operatorInput: boolean, meter: Meter, settings: Settings, channel: Channel, accept: (reply: Awaited<ReturnType<Completion>>) => boolean, sharedResults?: () => Record<number, string>, recall?: PublicRecall, report?: string, startActivity?: StartActivity, deferCompaction?: (reason: 'threshold' | 'overflow') => void) {
       const grant = enabled(actor) && settings.reads && channel !== 'retry' ? grants.get(actor) : undefined;
       const limits = modelLimits(model);
       const retention = limits.cache(settings.cache);
@@ -145,7 +146,7 @@ export function participantFiles(pi: ExtensionAPI, ctx: ExtensionContext, curren
       }
       return sessions.run({ actor, model, systemPrompt, content, options, meter, check, tools: available,
         allowed: name => name === 'read' ? remaining > 0 : name === 'shared_results' ? !!sharedResults && !sentResults : true,
-        channel, accept, recall, routing: channel === 'public', threshold: settings.compactThreshold });
+        channel, accept, recall, startActivity, deferCompaction, routing: channel === 'public', threshold: settings.compactThreshold });
     },
   };
 }

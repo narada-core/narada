@@ -30,11 +30,16 @@ const trace = join(root, 'inputs.jsonl');
 const traceInput = process.argv[4] === '--participants';
 const inputProbe = fileURLToPath(new URL('./fixtures/participant-input-trace.ts', import.meta.url));
 const requests = [];
+let holdReview = false, holdParticipants = false, sendHidden = false;
+const hiddenText = 'peer-only-marker-918';
+const reviewRequest = r => r.model === 'probe' && JSON.stringify(r.messages.at(-1).content).includes('Review this');
 const server = createServer(async (req, res) => {
   let body = '';
   for await (const chunk of req) body += chunk.toString();
   const request = JSON.parse(body);
   requests.push(request);
+  // Keep the selected provider call open until the test process exits.
+  if ((holdReview && reviewRequest(request)) || (holdParticipants && request.model !== 'probe')) return;
   if (traceInput && request.model === 'probe' && JSON.stringify(request.messages.at(-1)).includes('fourth-native-input')) {
     console.log(`TRACE provider ${Date.now()} port=${server.address().port}`);
   }
@@ -49,7 +54,9 @@ const server = createServer(async (req, res) => {
   const manage = production && model === 'probe' && n === 10;
   const participant = stockDisplay ? model !== 'probe' : production && model === 'first' && !direct;
   const reading = participant && request.messages.at(-1).role !== 'tool' && request.tools.some(tool => tool.function.name === 'read');
-  const call = reading ? { name: 'read', arguments: '{"path":"objective.md"}' } : participant ? { name: 'publish', arguments: JSON.stringify({ text: content }) } : manage ? { name: 'manage_participants', arguments: '{"command":"status"}' } : { name: 'ls', arguments: '{"path":"samples"}' };
+  const hidden = sendHidden && model === 'first' && !reading;
+  if (hidden) sendHidden = false;
+  const call = hidden ? { name: 'publish', arguments: JSON.stringify({ recipient: 'B', text: hiddenText }) } : reading ? { name: 'read', arguments: '{"path":"objective.md"}' } : participant ? { name: 'publish', arguments: JSON.stringify({ text: content }) } : manage ? { name: 'manage_participants', arguments: '{"command":"status"}' } : { name: 'ls', arguments: '{"path":"samples"}' };
   const response = list || manage || participant ? { role: 'assistant', content: participant ? null : manage ? 'Pausing.' : 'Listing the sample.', tool_calls: [{ index: 0, id: `call${n}`, type: 'function', function: call }] } : { role: 'assistant', content };
   for (const [delta, finish_reason] of [[response, null], [{}, list || manage || participant ? 'tool_calls' : 'stop']]) {
     const data = { id: 'probe', object: 'chat.completion.chunk', model, choices: [{ index: 0, delta, finish_reason }] };
@@ -124,7 +131,11 @@ async function native() {
     }
     checkPairs(screen);
     await waitFor('Native response received 2');
-    const main = requests.filter(r => r.model === 'probe').at(-1);
+    const latestMain = () => requests.filter(r => r.model === 'probe').at(-1);
+    const userText = () => JSON.stringify(latestMain().messages.filter(m => m.role === 'user'));
+    await waitFor(() => ['first', 'second', 'third'].every(name => userText().includes(`Reply from ${name}`)));
+    const main = latestMain();
+    for (const name of ['first', 'second', 'third']) assert.equal(userText().split(`Reply from ${name}`).length, 2);
     assert.doesNotMatch(JSON.stringify(main.messages), /Published by|narada:participant-post/);
     assert.ok(main.messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes('Reply from')));
     console.log('PASS: standard Pi displays three adjacent author/reply pairs and submits only reply text');
@@ -459,12 +470,23 @@ try {
   await writeFile(join(agent, 'models.json'), JSON.stringify({ providers: { local } }));
   await writeFile(join(agent, 'settings.json'), JSON.stringify({ radiusIntroShown: true, quietStartup: true, ...(paired && { compaction: { keepRecentTokens: 1 } }) }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(systemroot|windir|comspec|path|pathext|temp|tmp|userprofile|appdata|localappdata)$/i.test(k)));
-  const launch = (...extra) => pty.spawn(process.execPath, [...(paired ? ['--require', clock] : []), cli, ...extra, ...(production && !live ? ['--session-dir', join(agent, 'sessions'), '--tools', 'ls,read,manage_participants'] : ['--no-session', '--no-tools']), '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files', '--model', primary, '-e', idleOnly ? idle : fixture, ...(traceInput ? ['-e', inputProbe] : []), ...(production && !live ? ['-e', idle, '-e', fileURLToPath(new URL('../extensions/scheduler.ts', import.meta.url)), '-e', fileURLToPath(new URL('../extensions/auto-compact.ts', import.meta.url)), '-e', fileURLToPath(new URL('../extensions/repeat-turns.ts', import.meta.url))] : [])], {
-    ...size, cwd: root, env: { ...env, ...(live ? {} : { PI_CODING_AGENT_DIR: agent }), PARTICIPANT_PROBE_TRACE: trace, CI: '1', TERM: 'xterm-256color' },
+  const extensions = [idleOnly ? idle : fixture, ...(traceInput ? [inputProbe] : [])];
+  if (production && !live) {
+    extensions.push(idle, ...['readiness', 'scheduler', 'auto-compact', 'repeat-turns'].map(name =>
+      fileURLToPath(new URL(`../extensions/${name}.ts`, import.meta.url))));
+    if (stockDisplay && process.argv.includes('--repeat-first')) {
+      extensions.unshift(extensions.pop());
+      console.log('Load repeat before participants');
+    }
+  }
+  const launch = (crashProbe, ...extra) => pty.spawn(process.execPath, [...(paired ? ['--require', clock] : []), cli, ...extra, ...(production && !live ? ['--session-dir', join(agent, 'sessions'), '--tools', 'ls,read,manage_participants'] : ['--no-session', '--no-tools']), '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files', '--model', primary, ...extensions.flatMap(path => ['-e', path])], {
+    // WinPTY does not attach a console-list helper to an already terminated child.
+    ...size, ...(crashProbe ? { useConpty: false } : {}), cwd: root, env: { ...env, ...(live ? {} : { PI_CODING_AGENT_DIR: agent }), PARTICIPANT_PROBE_TRACE: trace, CI: '1', TERM: 'xterm-256color' },
   });
   function start(...extra) {
     exited = false;
-    proc = launch(...extra);
+    const crashProbe = extra[0] === '--crash-probe';
+    proc = launch(crashProbe, ...(crashProbe ? extra.slice(1) : extra));
     proc.onExit(() => { exited = true; });
     proc.onData(data => term.write(data));
   }
@@ -521,6 +543,51 @@ try {
     start('--session', join(folder, sessions[0]));
     checkPairs(await waitFor(s => (s.match(/Reply from /g) ?? []).length === 3));
     console.log('PASS: three author/reply pairs after restart');
+    await type('/diagnostics actor=A operation=response', 'A response #1 replied Blocking');
+    console.log('PASS: participant diagnostics available after restart');
+    const before = requests.length;
+    sendHidden = true;
+    await type('/repeat-cycle 1 3 --yes', 'Repeat stopped: completed');
+    assert.equal(sendHidden, false);
+    const checkHidden = () => assert.ok(requests.filter(r => r.model === 'probe').every(r => !JSON.stringify(r.messages).includes(hiddenText)));
+    checkHidden();
+    const steps = requests.slice(before).filter(reviewRequest);
+    assert.equal(steps.length, 3);
+    console.log('PASS: all three cycle prompts ran once despite intervening participant replies');
+    const interrupted = requests.length;
+    holdReview = true;
+    await type('/repeat-cycle 1 1 --yes', () => requests.slice(interrupted).some(reviewRequest));
+    proc.kill();
+    for (let i = 0; i < 100 && !exited; i++) await sleep(50);
+    assert.ok(exited);
+    holdReview = false;
+    term.reset();
+    start('--crash-probe', '--session', join(folder, sessions[0]));
+    await waitFor(screen => screen.includes('probe') && screen.includes('Review this'));
+    assert.equal(requests.slice(interrupted).filter(reviewRequest).length, 1);
+    console.log('PASS: process restart before Main response does not submit the interrupted prompt');
+    const afterMain = requests.length;
+    holdParticipants = true;
+    await type('/repeat-cycle 1 1 --yes', () => requests.slice(afterMain).some(r => r.model !== 'probe'));
+    assert.equal(requests.slice(afterMain).filter(reviewRequest).length, 1);
+    checkHidden();
+    assert.ok(!(await readFile(join(folder, sessions[0]), 'utf8')).includes(hiddenText));
+    console.log('PASS: hidden peer text absent from Main provider requests and saved session before and after restart');
+    // Closing the pseudoterminal permits graceful settlement. Simulate a crash instead.
+    process.kill(proc.pid, 'SIGKILL');
+    proc.kill(); // Close the WinPTY agent as well.
+    // node-pty 1.1.0 omits output worker disposal in its WinPTY kill path.
+    proc._agent?._conoutSocketWorker?.dispose();
+    for (let i = 0; i < 100 && !exited; i++) await sleep(50);
+    assert.ok(exited);
+    holdParticipants = false;
+    const entries = (await readFile(join(folder, sessions[0]), 'utf8')).trim().split('\n').map(JSON.parse);
+    const plan = entries.findLastIndex(e => e.customType === 'narada:cycle-plan-v1');
+    assert.ok(plan >= 0);
+    assert.ok(entries.slice(plan).some(e => e.message?.role === 'assistant' && e.message.stopReason === 'stop'));
+    const progress = entries.slice(plan).filter(e => e.customType === 'narada:cycle-progress-v1');
+    assert.deepEqual(progress.map(e => e.data), [{ id: entries[plan].data.id, completed: 1, phase: 'recipient', outcome: 'response', closed: false }]);
+    console.log('PASS: Main response saved before participant work ends, conversation remains open');
   } else if (!paired && production) await native(); else if (!paired && !idleOnly) await routingProbe();
   if (!paired && production && !live && !stockDisplay) {
     await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');

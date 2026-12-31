@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import register from '../extensions/scheduler.ts';
+import readiness from '../extensions/readiness.ts';
+import { activities } from '../extensions/readiness-client.ts';
 import { advance, localTime, nextTime, stamp } from '../extensions/prompt-schedule.ts';
 
 const start = localTime('2026-01-01 09:00');
@@ -178,6 +180,23 @@ test('missed one-time run stays available until dismissed; paused schedules surv
   assert.deepEqual(h.sent, ['Do Check']);
   h.fire('agent_settled'); await h.menu('2.', 'Delete', true); h.tick(60);
   assert.equal(h.sent.length, 1);
+});
+
+test('common readiness blocks scheduled work for posts but not for private activity', async t => {
+  const h = setup(t)();
+  const hooks = {};
+  h.ctx.sessionManager.getBranch = () => [];
+  readiness({ events: h.events, on: (key, fn) => { hooks[key] = fn; }, registerCommand() {} });
+  hooks.session_start({}, h.ctx);
+  t.after(() => hooks.session_shutdown());
+  const start = activities(h.pi);
+  start('private conversation', 'A');
+  h.events.emit('narada:participant-work', new Promise(() => {}));
+  const delivered = start('publication', 'B');
+  await h.add(); h.tick(61);
+  assert.deepEqual(h.sent, []);
+  delivered(); h.tick(1);
+  assert.deepEqual(h.sent, ['Do Check']);
 });
 
 test('participant and repeat work delay independent jobs; dispatch one at a time', async t => {

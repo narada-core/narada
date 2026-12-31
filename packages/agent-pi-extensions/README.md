@@ -71,6 +71,18 @@ it, or **F1** for help.
 Bookmarks have their own store. Renaming or removing one does not change
 the session log or the `/resume` index.
 
+## Conversation readiness
+
+Use `/readiness` to see which operations prevent the next automated prompt. The package loads `extensions/readiness.ts`. If you load individual extensions, include this file for the common check.
+
+Repeat, traversal, scheduled prompts, the optional work queue and context follow-ups wait until Main is idle. Main must have no pending input or compaction. There must be no initial public response, automatic exchange or post awaiting delivery to Main. A post can go to Main while an automated prompt waits.
+
+Private conversations, participant compaction, background response retries, paused participants and drafts that need approval do not block the next prompt. If a retry produces a post for Main, the delivery rule applies.
+
+The status line shows the reason for a wait. After 30 minutes, Pi gives a warning and continues to wait. Use `/readiness warn 10` to change the interval to 10 minutes on the current branch. This setting does not change request timeouts.
+
+If Pi cannot confirm an operation, it keeps the record. To remove a stale record, use `/readiness`, select the record and confirm. **Check the chat first.** This action does not cancel the operation. Another prompt can start.
+
 ## Scheduled prompts for Main
 
 Run `/scheduler` in an interactive chat. Select **Add scheduled prompt**. Enter a name and a plain text prompt. Select the time, set the run limit and check the next run before you confirm. Main can use tools. Each run can cost money. Close the menu to allow dispatch.
@@ -101,7 +113,7 @@ For proposals only, enable **Create**. Review **View prompt** before you select 
 
 Select a schedule to **View prompt**, **Pause**, **Resume**, **Edit schedule** or **Delete schedule**. Editing replaces the schedule and resets its limit. **Execution history** shows the last 100 dispatch attempts for this chat. The status line shows the next run or pending work.
 
-Pi sends one prompt at a time. It waits for Main, participant work, repeat runs, open dialogs, queued messages and editor drafts. If several times pass while Pi waits, it sends one prompt per schedule. It does not start a background process. Only the open chat can run its schedules.
+Pi sends one prompt at a time. The scheduler checks conversation readiness. It also waits for repeat runs, open dialogs and editor drafts. If several times pass while Pi waits, it sends one prompt per schedule. It does not start a background process. Only the open chat can run its schedules.
 
 When you reopen the chat, select **Review missed runs**. Select **Run missed prompt once** to approve one run or **Dismiss missed runs** to skip them. Future runs continue at their scheduled times. Pi does not replay missed runs automatically. Schedule names, prompt text and history are stored locally in the agent directory under `scheduler/`, separate from the chat transcript. A submitted prompt becomes a normal Main message.
 
@@ -118,6 +130,21 @@ Pi checks Main when a run finishes. **Mid-turn compaction** is **Off** by defaul
 **Compact after inactivity** is off by default. Set it to **On** for this Pi session only. Pi keeps the settings when you reload or resume the session. Other sessions have their own settings. To compact only Main when `/participants` is installed, set **Include participants** to **Off** (default: **On**).
 
 After 30 minutes without requests, Pi checks Main and each included participant’s public and private histories separately. Pi requests a summary only if the history uses at least 20% of its context window. You can change both limits. Pi skips paused participants and histories with unknown context use. It does not start if messages are pending. The timer runs once per idle period. A new request restarts the wait when work ends. Summaries can incur provider charges. This setting does not change **Compact on /compact** or the normal context limits.
+
+## Participant status and diagnostics
+
+Use `/participants status` to see the last response, compaction result and current work for each participant. **Blocking** means that the next automated prompt must wait. **Background** means that this operation does not prevent the next prompt. Each operation has its own elapsed time, inactivity time, time left and retry count. The display also shows pending inputs and public context use. `?` means unknown. `—` means no active timer or count. `expired` means that the time limit was reached.
+
+In **Session settings → Conversation → Participant status**, select **Connected** (default) or **Activity or failure**. In **Session settings → Resource limits**, set **Diagnostic history (days)** and **Diagnostic storage (MB)**. The defaults are 30 days and 100 MB for each saved Pi session. Pi deletes the oldest events first. It stores metadata in a separate `native-participants/*.diagnostics.sqlite` file. It does not store prompts, tool arguments, private text, credentials or raw error messages in this file.
+
+Use `/diagnostics` to see up to 100 events, newest first. Combine filters as necessary:
+
+- `/diagnostics actor=A operation=compaction failure=failed` shows failed attempts and their categories.
+- `/diagnostics actor=C operation=compaction failure=timeout` shows inactivity timeouts. `failure=request-timeout` identifies a timeout reported by the request, not the inactivity timer.
+- `/diagnostics from=2026-12-30T18:00:00Z to=2026-12-30T19:00:00Z` selects a UTC interval.
+- `/diagnostics cycle=PLAN-ID prompt=3` selects the third step of a plan. Replace `PLAN-ID` with the ID from the diagnostic record.
+
+`unknown` means that Pi could not classify the error. Reset records show the cause, count and time interval. If storage fails, Pi warns you and tries again in the background. The buffer holds 1,024 waiting events. Check `/participants status` for dropped events. Diagnostic records do not restart work.
 
 ## Participant token usage
 
@@ -192,15 +219,32 @@ Select a participant to change file access, publication, future deliveries or co
 
 ### Participant settings
 
+For `/repeat-cycle` with several participants, see the [joint configuration and progress inventory](REPEAT-PARTICIPANTS.md). It includes a five-actor example, known inconsistencies and a reproduction matrix.
+
 **Main receives published posts as user text.** In the standard Pi terminal, the extension sends a custom message, not an editor submission. Other extensions that monitor only the `input` event do not receive these posts. The same address and round rules apply to typed text and public posts. Main can start a paid turn or use tools. If Main is busy, Pi uses the steering queue. During compaction the extension holds posts and ordinary editor submissions until Pi finishes or cancels compaction. If the extension still holds input when you try to change branches, Pi cancels the branch change. Wait for the queued input to finish. Then select the branch again. Pi keeps follow-ups in a separate queue. A later follow-up can reach Main first. If order matters, wait until compaction and pending submissions finish before you send a follow-up. Select **Publication → Require approval** or **Never** to prevent automatic submission. Pi asks for confirmation before it restores a connection saved before native submission.
 
 **The scheduler counts calls, not posts.** With one participant and the default automatic publication setting, a side round alternates with a Main-only turn. For example, if Luna stays silent after your first question, Main answers the next question alone. The same rule applies if Luna publishes an answer. At the limit, Pi blocks a recognized direct address and shows a notice. It does not send the question to Main. If you tell Main to stay silent and Pi cannot identify the participant, Pi also blocks the message. The next eligible input can start a new side round. No reset command is necessary.
 
-The scheduler counts a call before the provider returns. Silence, failure or cancellation cannot change that decision. Each additional automatic call in the same round adds one Main-only turn at the end of the cycle. This prevents a group of automatic replies from starting an endless sequence. Calls that require approval or cannot publish do not use the automatic limit. Approval submits the draft as a user message. It does not send a separate copy to peers.
+The scheduler counts a call before the provider returns. Silence, failure or cancellation cannot change that decision. Each additional automatic call in the same round adds one Main-only turn at the end of the cycle. This prevents a group of automatic replies from starting an endless sequence. Calls that require approval or cannot publish do not use the automatic limit. At approval, Pi checks the current delivery and visibility rules before it sends the draft.
 
-Use `/participants auto-reply A on` to allow additional side rounds. The default is `off`. If any eligible participant has this setting on, the exchange can continue within the shared limit. The extension does not check who sent the message. This setting does not limit Main calls. Private messages and unpublished drafts do not go to Main.
+Use `/participants auto-reply A on` to let A respond in additional rounds. The default is `off`. This setting does not enable other participants. A direct address from Main permits one reply from the recipient. The shared limit, pause state and permissions still apply. These settings do not limit Main calls.
+
+**Peer messages.** In `/participants`, open **Default settings → Conversation**. To change one participant, open that participant’s **Settings → Conversation**. Select **Inherit default** to remove an override.
+
+- **Default recipients** applies to the sender. Select **Main and peers** (default), **Main only** or **Peers only**. A structured recipient takes priority over an address in the text. If the sender does not specify a recipient, the default applies.
+- **Explicit peer addressing overrides auto-reply** is on by default. A direct address from another participant permits one reply. Turn this off for the recipient to apply the normal auto-reply rule.
+- **Peer exchanges block conversation progress** is off by default. Turn it on for the recipient to make automated prompts wait for the peer exchange.
+- **Peer messages in Main** is **Hidden** by default. The operator sees a notice. Main does not receive the message. **Context only** adds the text without starting a Main turn. **Start Main** permits a new turn or steering. The more restrictive setting of the sender and recipient applies. A normal broadcast to Main and peers is not a hidden peer message.
+
+These controls apply to delivery, not to quotations. A participant can repeat information in a later public post.
 
 **Round status.** The line above the editor shows the active participant, elapsed time, queued participants and remaining automatic replies. Each participant can run more than once. The line shows the latest state for each participant. **All participants silent** means every scheduled turn ended without a reply by choice. A timeout, failure, cancellation or draft has a separate status. **Round complete** means the scheduler has finished. **Main replying** means another answer is in progress. **No extra side round** means the scheduler did not request another side round. The line stays until the next round or disconnect. It is not part of the transcript or model input.
+
+**Public response recovery.** If a response times out or the provider reports an error, the participant can make one more request in the background. This request uses the original input. It can incur a charge. A format correction has a separate limit. A late response from an expired request cannot create a post or a draft.
+
+**Participant compaction.** The router applies the publication policy before it starts a threshold summary. Other participants and the repeat sequence can continue. After compaction, the participant receives the permitted pending messages in one request. If the original request exceeded the context limit, this request also includes the interrupted input. A second overflow pauses that participant.
+
+If compaction fails twice, use `/participants resume A` (replace `A` with the participant slot). You can retry compaction, keep the existing context or start with a new context. The participant does not receive messages sent during a pause. Reload and restart discard pending work.
 
 **Reasoning and output budgets.** In a participant’s **Settings → Resource limits**, set **Reasoning tokens per call** to a positive value for OpenRouter reasoning models that use the chat completions API. Pi requests this budget instead of the thinking level. For example, 16,000 reasoning tokens and 9,999 output tokens give a combined limit of 25,999 tokens per call. Pi reduces the reasoning allowance first if the model limit is lower. The provider can adjust the split. A larger combined limit can increase cost. Set the reasoning budget to 0 (default) to keep the original combined output limit and thinking level. Other providers keep their existing settings.
 
@@ -212,7 +256,7 @@ The progress display shows the last call's combined output. When the provider re
 
 **Participant execution** defaults to **Sequential**. Participants run one at a time. Pi does not send a second, attributed copy of a post to other participants. To start requests together, open `/participants` → **Session settings** → **Conversation** → **Participant execution** → **Parallel**. After Main replies, each available participant can start its next turn immediately. A busy participant processes its own turns in order. For example, A can answer Main again while B still works on the first turn. Pi checks delivery permissions again before each queued request starts. The side-turn limit, priority, delivery rules and context exclusions still apply. When a user message starts a side round, participants receive it as O, subject to the delivery and context rules for O. The public session keeps a neutral completion message instead of the routing decision. A public post can trigger the same authorized file tools as typed input. If a saved connection has file access but no record of consent for posts, Pi asks for confirmation before it restores the connection. If you decline, participants stay disconnected. Pi does not change the saved settings. Parallel requests can reach provider rate limits sooner.
 
-Pi submits a post when it is published. It does not wait for the other participants. The old `replyTiming` setting has no effect. Approval submits the draft as user text. Pi does not execute participant text as local commands. While connected, Pi sends slash text that reaches the participant input handler literally, without expanding skills or prompt templates. Local commands that Pi handles before the input handler remain operator controls.
+Pi submits a post when it is published. It does not wait for the other participants. The old `replyTiming` setting has no effect. For delivery to Main, Pi sends only the message text to the model. Pi does not execute participant text as local commands. While connected, Pi sends slash text that reaches the participant input handler literally, without expanding skills or prompt templates. Local commands that Pi handles before the input handler remain operator controls.
 
 For three rounds, open `/participants` → **Session settings** → **Conversation** → **Auto-reply limit per exchange** → **Edit**. Enter `3`. With auto-reply on for Luna, one prompt can produce this sequence:
 
@@ -234,11 +278,12 @@ Use **Session settings** for controls that apply to the entire session. Use **De
 
 | Group | Controls and limits |
 |---|---|
-| Conversation (session) | Auto-reply limit per exchange: 1–99 (default 1); side turns 1–32 or 0 for automatic; least recently served or list order; recognize names and @slots, @ prefixes only or @slots only. |
+| Conversation (session) | Auto-reply limit per exchange: 1–9,999 (default 1). The same limit applies to each repeat prompt. High limits can increase model costs; side turns 1–32 or 0 for automatic; least recently served or list order; recognize names and @slots, @ prefixes only or @slots only. |
 | Conversation (participant) | Additional side rounds, direct addressing, structured or plain text, discard or retry once, 1–10 drafts. A retry cannot repeat a file read. |
 | Context and caching | Cache retention: provider default, none, short or long. Pi 1.10.0 uses the same cache key policy for short, long and provider default on Codex. The Codex participant menu shows only provider default and none. |
 | Model settings | Provider default, low, medium or high reasoning effort on supported OpenAI-compatible reasoning models. |
-| Resource limits (participant) | Output 1–131,072 tokens per call (default 4,000). The participant menu shows model limits, including the 16-token minimum for OpenAI Responses and Codex, and identifies unsupported overrides; public and private deadlines 1–600 seconds (defaults 60 and 120); 0–8 reads per request and 1–2,000 lines per read. |
+| Resource limits (participant) | Output 1–131,072 tokens per call (default 4,000). The participant menu shows model limits, including the 16-token minimum for OpenAI Responses and Codex, and identifies unsupported overrides; public response inactivity and private request deadlines 1–600 seconds (defaults 600 and 120 respectively); 0–8 reads per request and 1–2,000 lines per read. |
+| Compaction (participant) | Compaction inactivity: 1–600 seconds (default 600). New summary output resets this timer. The response timer does not run during compaction. |
 | Resource limits (session) | Render wait 0–2,000 ms (default 150); 1–10 participants; 1–32 nickname characters. A smaller name limit applies to new names. |
 
 **Participant compaction.** In `/participants`, select a participant, then **Compaction**. **Compact now** asks Pi to summarize that participant’s public and private histories separately. Pi skips empty, short or busy sessions. **Compact on /compact** is off by default. When on, it runs after successful manual compaction of Main, not after automatic compaction. Pi also reports extension-initiated compaction as manual. The participant extension excludes automatic requests from `/auto-compact` and `/idle-compaction`. Main instructions and summaries are not forwarded. **Compact on threshold** defaults to 35%. Select **Edit** and enter 1–100. Pi checks each session independently on participant turns. Overflow recovery remains active. Compaction can incur provider charges.
@@ -475,7 +520,13 @@ Review the numbered prompts. Select a row to read or edit the full prompt for th
 - `/repeat-cancel` stops the active cycle. You can restart a cancelled or completed cycle, but you cannot resume it.
 - `--yes` skips review, including the warning about replacing an active run. Use it only if you know the sequence.
 
-**Participants during `/repeat` and `/repeat-cycle`.** After each completed iteration, including the last, eligible participants can respond. They receive the current prompt without the repeat instructions. This also applies when you resume or restart a saved sequence. Each participant request can incur a charge. The usual delivery, context, timeout and publication rules apply. Each iteration starts a separate cycle. Pi waits for participant requests to finish before the next iteration. It does not wait for draft approval. Published replies, including approved drafts, can start extra Main turns. These turns do not count as repeat iterations.
+**Participants during `/repeat` and `/repeat-cycle`.** Repeat prompts use the same round limits and Main-only turns as operator prompts. An iteration does not reset the limits. Eligible participants receive the current prompt without the repeat instructions. A recognized direct request goes to the intended participant, not to Main. A cycle records the recipient identity. A rename does not redirect a saved request. When a saved cycle has a recognized direct address but no identity, confirm the recipient before delivery, even with `--yes`.
+
+Each participant request can incur a charge. The usual delivery, context, timeout and publication rules apply. The default response inactivity limit is 600 seconds. Pi does not wait for draft approval or background retries. Published replies can start extra Main turns. These turns do not count as repeat iterations.
+
+**Cycle progress.** Pi records the result for the intended recipient first. For Main, Pi saves the final response before it waits for participants. For a direct request, Pi waits for the participant result, not just acceptance of the request. Pi records intentional silence, a blocked request and a pending retry as different results. A late retry can update its own result only. It cannot advance the cycle again.
+
+Pi records the end of the conversation separately. Queued Main input and required participant work must finish before the next prompt or normal cycle completion. This also applies to the last prompt. The status line shows the pending operation. If Pi cannot confirm a response after 15 idle checks, it stops the cycle. Pi does not automatically resume an interrupted cycle when you open the chat.
 
 This applies with or without `--notify`. It does not apply to `/repeat-then-notify` or traversal commands. `/repeat-cancel` stops the sequence after the current iteration. It does not cancel a participant request already in progress.
 

@@ -1,13 +1,18 @@
 import { join } from 'node:path';
+import { readiness } from './readiness-client.js';
 import { newSequence, pickSequence, storeSequence, type Sequence } from './repeat-library.js';
 import { getAgentDir, buildSessionContext, DEFAULT_COMPACTION_SETTINGS, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { MAX_ITERATIONS, checkpoint, composeSequence, eligible, latest, operatorEntry, position, preview, savePlan, selectPrompts, type Plan, type Snapshot } from './repeat-cycle.js';
+import { MAX_ITERATIONS, checkpoint, composeSequence, eligible, latest, operatorEntry, position, preview, savePlan, selectPrompts, type Plan, type Snapshot, type StepOutcome } from './repeat-cycle.js';
 
 // Identity follows the actual dispatch across Pi's async preflight. No tag
 // goes into the prompt, history, or provider body.
+import type { PromptRef } from './participant-diagnostics.js';
+export type DirectRoute = { identity?: string; label?: string; send(onRetry: (outcome: StepOutcome) => void, ref?: PromptRef): Promise<StepOutcome> };
+export type RouteQuery = { text: string; identity?: string; route?: DirectRoute };
 export type RepeatDispatch = {
+	ref?: PromptRef;
 	message: string;
 	prompt?: string;
 	current(): boolean;
@@ -480,15 +485,63 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 	let automaticCompact = false;
 	pi.events?.on?.('narada:threshold-main', active => { automaticCompact = active === true; });
 	let cycle: Snapshot | undefined;
+	const gate = readiness(pi, 'Repeat');
 	let wake: NodeJS.Timeout | undefined;
 	function clearWake() { clearTimeout(wake); wake = undefined; }
 	let cycleWaitingForThreshold = false;
+	// Pi can report idle while an earlier participant turn is still publishing.
+	// Track the actual work, including turns started by an intervening reply.
+	const participants = new Set<Promise<unknown>>();
+	pi.events?.on?.('narada:participant-work', value => {
+		if (disposed || !(value instanceof Promise)) return;
+		participants.add(value);
+		const done = () => { participants.delete(value); };
+		void value.then(done, done);
+	});
+	let settling: RepeatDispatch | undefined;
+	let monitor: NodeJS.Timeout | undefined;
+	function stopMonitor() {
+		clearInterval(monitor);
+		monitor = undefined;
+	}
+	function watchCycle(ctx: ExtensionContext) {
+		stopMonitor();
+		let idleTicks = 0;
+		const watched = cycle;
+		let step = state.nextIteration;
+		monitor = setInterval(() => {
+			if (disposed || !state.active || cycle !== watched) return stopMonitor();
+			if (step !== state.nextIteration) {
+				step = state.nextIteration;
+				idleTicks = 0;
+			}
+			updateStatus(ctx);
+			if (dispatching || compacting || settling || cycleWaitingForThreshold || queuedCompact !== undefined ||
+				participants.size || !ctx.isIdle() || ctx.hasPendingMessages?.()) {
+				idleTicks = 0;
+				return;
+			}
+			if (++idleTicks < 15) return;
+			idleTicks = 0;
+			// Only a recorded checkpoint authorizes automatic continuation.
+			if (!awaitingAgentStart && !iterationStarted && watched && state.nextIteration === watched.completed + 1) {
+				void afterSettlement(ctx);
+				return;
+			}
+			finish(ctx, 'Pi is idle but prompt completion is unconfirmed. Check the chat before /repeat-resume. The prompt can run again.', 'aborted');
+		}, 1000);
+		monitor.unref?.();
+	}
 	let compactEvery = 0;
 	let compactDue = false;
 	let compacting: symbol | undefined;
 
 	function resetCompaction() {
+		gate.cancel();
 		clearWake();
+		stopMonitor();
+		settling = undefined;
+		interveningRun = false;
 		compactEvery = 0;
 		compactDue = false;
 		compacting = undefined;
@@ -531,8 +584,15 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 			return;
 		}
 		if (cycle) {
-			const phase = compacting ? 'Compacting' : iterationStarted || awaitingAgentStart ? 'Running' : 'Waiting';
-			ctx.ui.setStatus('repeat-turns', `${position(cycle, cycle.completed)} · ${phase}`);
+			const phase = compacting ? 'Compacting' : cycleWaitingForThreshold ? 'Waiting for context follow-up'
+				: settling ? 'Waiting for participant replies'
+				: interveningRun ? 'Waiting for another Main turn'
+				: iterationStarted ? (ctx.isIdle() ? 'Waiting for Main to finish the turn' : 'Main running')
+				: participants.size ? `Waiting for participant work (${participants.size})`
+				: ctx.hasPendingMessages?.() ? 'Waiting for queued messages'
+				: awaitingAgentStart ? 'Waiting for prompt start'
+				: !ctx.isIdle() ? 'Waiting for Pi to become idle' : 'Preparing next prompt';
+			ctx.ui.setStatus('repeat-turns', `${position(cycle, cycle.phase === 'recipient' ? cycle.completed - 1 : cycle.completed)} · ${phase}`);
 			return;
 		}
 		const completed = state.nextIteration - 1;
@@ -553,7 +613,7 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 
 	function finish(ctx: ExtensionContext, reason: string, outcome: "finished" | "aborted" | "failed" = reason === "cancelled" ? "aborted" : "finished"): void {
 		resetCompaction();
-		if (cycle && !cycle.closed && (outcome === 'finished' || reason === 'cancelled')) checkpoint(pi, cycle, cycle.completed, true);
+		if (cycle && !cycle.closed && (outcome === 'finished' || reason === 'cancelled')) checkpoint(pi, cycle, cycle.completed, 'stopped');
 		const notifyOnFinish = consumeFinishNotification();
 		inboxPollController?.abort();
 		inboxPollController = undefined;
@@ -593,11 +653,25 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 		return state.generation;
 	}
 
+	function directRoute(text: string, identity?: string): DirectRoute | undefined {
+		const query: RouteQuery = { text, identity };
+		pi.events?.emit('narada:repeat-recipient', query);
+		return query.route;
+	}
+
 	async function dispatchNext(ctx: ExtensionContext): Promise<void> {
 		if (disposed || !state.active || dispatching || awaitingAgentStart || iterationStarted || compacting) return;
 		if (state.stopRequested) {
 			finish(ctx, "cancelled");
 			return;
+		}
+		if (!gate.ready(ctx, participants.size > 0)) {
+			updateStatus(ctx);
+			return afterSettlement(ctx);
+		}
+		if (cycle?.phase === 'recipient') {
+			checkpoint(pi, cycle, cycle.completed, 'conversation');
+			if (lastAssistantRequestedStop) return finish(ctx, lastAssistantStopReason || `agent emitted ${STOP_MARKER}`);
 		}
 		if (state.nextIteration > state.total) {
 			const resumable = state.mode === "traverse"
@@ -697,15 +771,44 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 				: [`Emit ${STOP_MARKER} only if the objective is complete, explicitly cancelled, or has no nonredundant executable continuation. If stopping, put it (optionally with reason="...") at the end of the final line; do not continue after it.`]),
 		].join("\n");
 
+		// The traversal inbox poll can yield to another source.
+		const release = gate.reserve(ctx);
+		if (!release) {
+			dispatching = false;
+			return afterSettlement(ctx);
+		}
 		awaitingAgentStart = true;
 		iterationStarted = false;
 		iterationProducedAssistant = false;
 		lastAssistantRequestedStop = false;
 		lastAssistantStopReason = "";
 		try {
-			const step = cycle?.prompts[(iteration - 1) % cycle.prompts.length];
+			const index = cycle ? (iteration - 1) % cycle.prompts.length : 0;
+			const step = cycle?.prompts[index];
+			const identity = cycle?.recipients?.[index];
+			const ref = cycle && { plan: cycle.id, step: iteration };
+			const route = shareRepeat && identity !== null ? directRoute(step ?? state.prompt, identity) : undefined;
+			if (identity || route) {
+				// No Main submission or synthetic agent events for a direct request.
+				awaitingAgentStart = false;
+				release();
+				const plan = cycle;
+				let outcome: StepOutcome = 'unavailable';
+				if (!route || (identity && route.identity !== identity)) ctx.ui.notify('The intended participant is unavailable. Step skipped.', 'warning');
+				else outcome = await route.send(result => {
+					if (plan && !isStale() && cycle === plan) pi.appendEntry('narada:cycle-retry-v1', { id: plan.id, step: iteration, outcome: result });
+				}, ref);
+				if (isStale() || !state.active) return;
+				if (plan) checkpoint(pi, plan, iteration, 'recipient', outcome);
+				state.nextIteration = iteration + 1;
+				persist();
+				dispatching = false;
+				completeStep(ctx, false);
+				if (state.active) await afterSettlement(ctx);
+				return;
+			}
 			const dispatch: RepeatDispatch = {
-				message: step ?? message,
+				ref, message: step ?? message,
 				prompt: shareRepeat ? (step ?? state.prompt) : undefined,
 				current: () => participantDispatch === dispatch && awaitingAgentStart && !isStale(),
 				owns: () => ownership.getStore() === dispatch,
@@ -723,6 +826,7 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 			persist();
 			updateStatus(ctx);
 		} catch (error) {
+			release();
 			if (isStale()) return;
 			awaitingAgentStart = false;
 			iterationStarted = false;
@@ -737,6 +841,7 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 
 	let stopListening: (() => void) | undefined;
 	pi.on("session_start", async (_event, ctx) => {
+		participants.clear();
 		stopListening?.();
 		stopListening = pi.events?.on?.('narada:participant-interrupt', () => {
 			if (!state.active || !shareRepeat) return;
@@ -779,7 +884,7 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 			persist();
 			ctx.ui.notify(state.mode === "traverse" ? "Interrupted traversal recovered as resumable." : "Interrupted repeat recovered as stopped.", "warning");
 		}
-		if (cycle && !cycle.closed) ctx.ui.notify(`Interrupted cycle: ${cycle.completed}/${cycle.total} completed. Check the chat before /repeat-resume.`, 'warning');
+		if (cycle && !cycle.closed) ctx.ui.notify(`Interrupted cycle: ${cycle.completed}/${cycle.total} steps recorded. Check the chat.`, 'warning');
 		cycle = undefined;
 		updateStatus(ctx);
 	});
@@ -836,7 +941,12 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 		if (disposed || !state.active || !iterationStarted || state.mode !== "repeat") return;
 		const messages = Array.isArray(event.messages) ? event.messages : [];
 		for (let index = messages.length - 1; index >= 0; index -= 1) {
-			const text = assistantText(messages[index]);
+			const message = messages[index];
+			if (cycle && message?.role === 'assistant' && message.stopReason && message.stopReason !== 'stop') {
+				iterationProducedAssistant = false;
+				break;
+			}
+			const text = assistantText(message);
 			if (!text) continue;
 			iterationProducedAssistant = true;
 			const stopReason = repeatStopReason(text);
@@ -850,6 +960,10 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 
 	pi.on("message_end", async (event, ctx) => {
 		if (disposed || !state.active || !iterationStarted) return;
+		if (cycle && event.message.role === 'assistant' && event.message.stopReason && event.message.stopReason !== 'stop') {
+			iterationProducedAssistant = false;
+			return;
+		}
 		const text = assistantText(event.message);
 		if (!text) return;
 		iterationProducedAssistant = true;
@@ -877,6 +991,12 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 		updateStatus(ctx);
 	});
 
+	pi.events?.on?.('narada:threshold-released', ctx => {
+		if (!cycleWaitingForThreshold || !state.active || disposed) return;
+		cycleWaitingForThreshold = false;
+		void afterSettlement(ctx as ExtensionContext);
+	});
+
 	function holdCycle(event: object, ctx: ExtensionContext): boolean {
 		if ((!cycle && !compactDue && !cycleWaitingForThreshold) || state.nextIteration > state.total) return false;
 		const decision: { status?: "wait" | "paused" | "ready" } = {};
@@ -900,12 +1020,20 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 		// Wait before compaction, stop handling or dispatch, regardless of hook order.
 		const dispatch = participantDispatch;
 		participantDispatch = undefined;
+		if (cycle && state.active && iterationStarted && iterationProducedAssistant && !('aborted' in event && event.aborted)
+			&& cycle.completed < state.nextIteration - 1) {
+			checkpoint(pi, cycle, state.nextIteration - 1, 'recipient', 'response');
+		}
 		if (dispatch?.settle) {
+			settling = dispatch;
+			updateStatus(ctx);
 			const runtime = runtimeGeneration, generation = state.generation;
 			try {
 				await dispatch.settle('aborted' in event && event.aborted === true);
 			} catch (error) {
 				ctx.ui.notify(`Could not deliver this iteration to participants: ${String(error)}`, 'warning');
+			} finally {
+				if (settling === dispatch) settling = undefined;
 			}
 			if (disposed || runtime !== runtimeGeneration || generation !== state.generation) return;
 		}
@@ -940,12 +1068,14 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 	async function afterSettlement(ctx: ExtensionContext): Promise<void> {
 		// A later settlement hook can start automatic compaction. It makes Pi busy
 		// without emitting another agent_settled when compaction ends.
-		if (ctx.mode !== 'tui' && ctx.isIdle()) return dispatchNext(ctx);
+		const ready = () => gate.ready(ctx, participants.size > 0);
+		if (ctx.mode !== 'tui' && ready()) return dispatchNext(ctx);
 		const runtime = runtimeGeneration, generation = state.generation;
 		clearWake();
 		const attempt = () => {
 			if (disposed || runtime !== runtimeGeneration || generation !== state.generation || !state.active || cycleWaitingForThreshold) return;
-			if (ctx.isIdle()) { clearWake(); void dispatchNext(ctx); return; }
+			if (ready()) { clearWake(); void dispatchNext(ctx); return; }
+			if (cycle) updateStatus(ctx);
 			if (!wake) {
 				wake = setTimeout(() => { wake = undefined; attempt(); }, 250);
 				wake.unref();
@@ -975,19 +1105,21 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 			return;
 		}
 		iterationProducedAssistant = false;
+		completeStep(ctx, compactHandled);
+		if (state.active && !holdCycle(event, ctx)) await afterSettlement(ctx);
+	}
+
+	function completeStep(ctx: ExtensionContext, compactHandled: boolean) {
 		if (cycle) {
-			checkpoint(pi, cycle, state.nextIteration - 1, state.stopRequested || lastAssistantRequestedStop);
 			updateStatus(ctx);
 			if (state.stopRequested) return finish(ctx, 'cancelled');
-			if (cycle.closed && !lastAssistantRequestedStop) return finish(ctx, 'completed');
 		}
-		if (lastAssistantRequestedStop) {
+		if (lastAssistantRequestedStop && !cycle) {
 			const reason = lastAssistantStopReason || `agent emitted ${STOP_MARKER}`;
 			finish(ctx, reason);
 			return;
 		}
 		compactDue = !compactHandled && compactEvery > 0 && state.nextIteration <= state.total && (state.nextIteration - 1) % compactEvery === 0;
-		if (!holdCycle(event, ctx)) await afterSettlement(ctx);
 	}
 
 	async function startRepeat(args: string, ctx: ExtensionContext, notifyOnFinish: boolean, commandName: string): Promise<void> {
@@ -1017,7 +1149,7 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 		persist();
 		updateStatus(ctx);
 		if (ctx.isIdle()) await dispatchNext(ctx);
-		else ctx.ui.notify("Repeat queued. It will start when Pi settles.", "info");
+		else { ctx.ui.notify("Repeat queued. It will start when Pi settles.", "info"); await afterSettlement(ctx); }
 	}
 
 	pi.registerCommand("notify-on-agent-end", {
@@ -1042,6 +1174,17 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 	async function launch(ctx: ExtensionContext, plan: Plan, action: 'Start' | 'Resume' | 'Restart', completed: number, yes: boolean) {
 		const runtime = runtimeGeneration, generationBefore = state.generation;
 		if (!yes && !await preview(ctx, plan, action, completed, state.active)) return;
+		if (!plan.recipients) {
+			const recipients: (string | null)[] = [];
+			for (const [i, prompt] of plan.prompts.entries()) {
+				const route = directRoute(prompt);
+				if (route && !route.identity) return ctx.ui.notify(`Check the address in prompt ${i + 1}. Cycle not started.`, 'warning');
+				if (route && action !== 'Start' && !await ctx.ui.confirm(`Send prompt ${i + 1} to ${route.label}?`,
+					'This saved plan has no recipient identity. Confirm the recipient before delivery.')) return;
+				recipients.push(route?.identity ?? null);
+			}
+			if (recipients.some(Boolean)) plan = { ...plan, recipients };
+		}
 		if (disposed || runtime !== runtimeGeneration || generationBefore !== state.generation)
 			return ctx.ui.notify('Cycle not started. The session or active run changed.', 'warning');
 		const generation = supersedeActiveRun(ctx);
@@ -1050,6 +1193,7 @@ export default function (pi: ExtensionAPI, library = join(getAgentDir(), 'repeat
 		compactEvery = cycle.compactEvery;
 		state = { ...emptyState(), active: true, mode: 'repeat', prompt: cycle.prompts[0], total: cycle.total,
 			nextIteration: completed + 1, notifyOnFinish: cycle.notify, generation };
+		watchCycle(ctx);
 		persist();
 		updateStatus(ctx);
 		if (ctx.isIdle()) await dispatchNext(ctx);

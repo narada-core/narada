@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DispatchOwner, WorkQueue, type Dispatch, type QueueOutcome } from "./queue-core.js";
+import { readiness } from './readiness-client.js';
 import { parseRepeatInvocation } from "./repeat-turns.js";
 
 const repeatPattern = /^\/(repeat|repeat-then-notify) (.+)$/s;
@@ -18,6 +19,8 @@ export function classifyQueueText(text: string) {
 
 // Opt-in: use only in a profile where this queue and its Repeat handler own automatic sends.
 export default function registerWorkQueue(pi: ExtensionAPI) {
+	const gate = readiness(pi, 'Work queue');
+	let retry: NodeJS.Timeout | undefined;
 	const owner = new DispatchOwner();
 	let ctx: ExtensionContext | undefined;
 	let closed = false;
@@ -63,7 +66,11 @@ export default function registerWorkQueue(pi: ExtensionAPI) {
 				const options = { expandPromptTemplates: true, deliverAs: undefined };
 				pi.sendUserMessage(item.text, options);
 			}
-			else pi.sendUserMessage(item.text);
+			else {
+				const release = gate.reserve(ctx);
+				if (!release) return finish({ status: 'rejected', reason: 'Pi is busy.' });
+				try { pi.sendUserMessage(item.text); } catch (error) { release(); throw error; }
+			}
 		} catch (error) { finish({ status: "unconfirmed", reason: String(error) }); }
 	});
 	const queue = new WorkQueue(classifyQueueText, { dispatch, owner });
@@ -78,7 +85,13 @@ export default function registerWorkQueue(pi: ExtensionAPI) {
 		scheduled = true;
 		setImmediate(async () => {
 			scheduled = false;
-			if (closed || !ctx?.isIdle() || ctx.hasPendingMessages() || !queue.canDispatch) return;
+			clearTimeout(retry);
+			if (closed || !ctx || !queue.canDispatch) return gate.cancel();
+			if (!gate.ready(ctx)) {
+				retry = setTimeout(pump, 250);
+				retry.unref();
+				return;
+			}
 			const running = queue.runNext();
 			show();
 			const result = await running;
@@ -124,8 +137,9 @@ export default function registerWorkQueue(pi: ExtensionAPI) {
 		// Reload cannot cancel an earlier send. Require a fresh Pi process to reopen this queue.
 		if ("reason" in event && event.reason === "reload") { closed = true; queue.dispose(); }
 	});
-	pi.on("session_shutdown", () => { closed = true; queue.dispose(); });
-	pi.on("session_tree", () => { closed = true; queue.dispose(); show(); });
+	function close() { closed = true; clearTimeout(retry); gate.cancel(); queue.dispose(); }
+	pi.on("session_shutdown", close);
+	pi.on("session_tree", () => { close(); show(); });
 	pi.registerShortcut("ctrl+alt+q", { description: "Add draft to work queue", handler: current => {
 		ctx = current;
 		try {

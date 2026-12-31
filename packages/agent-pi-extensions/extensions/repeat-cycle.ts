@@ -6,8 +6,9 @@ export const operatorEntry = 'narada:cycle-input-v1';
 const planEntry = 'narada:cycle-plan-v1';
 const progressEntry = 'narada:cycle-progress-v1';
 export const eligible = (text: unknown): text is string => typeof text === 'string' && !!text.trim() && !text.trimStart().startsWith('/');
-export type Plan = { prompts: string[]; total: number; compactEvery: number; notify: boolean };
-type Progress = { id: string; completed: number; closed: boolean };
+export type Plan = { prompts: string[]; recipients?: (string | null)[]; total: number; compactEvery: number; notify: boolean };
+export type StepOutcome = 'response' | 'intentional silence' | 'unavailable' | 'prohibited' | 'limit' | 'retry pending' | 'retry timed out' | 'failed';
+type Progress = { id: string; completed: number; closed: boolean; phase?: 'recipient' | 'conversation' | 'stopped' };
 export type Snapshot = Plan & Progress;
 
 // The message role alone cannot distinguish direct input from automatic submissions.
@@ -28,9 +29,11 @@ export function savePlan(pi: ExtensionAPI, plan: Plan, completed: number) {
   return snapshot;
 }
 
-// Record successful settlements, not dispatches. Never skip an uncertain turn on recovery.
-export function checkpoint(pi: ExtensionAPI, snapshot: Snapshot, completed: number, closed = false) {
-  const progress = { id: snapshot.id, completed, closed: closed || completed === snapshot.total };
+// A recipient outcome releases the step, not the conversation. A late retry
+// writes a separate entry and cannot change the position of this or another plan.
+export function checkpoint(pi: ExtensionAPI, snapshot: Snapshot, completed: number, phase: NonNullable<Progress['phase']>, outcome?: StepOutcome) {
+  const closed = phase === 'stopped' || (phase === 'conversation' && completed === snapshot.total);
+  const progress = { id: snapshot.id, completed, closed, phase, ...(outcome && { outcome }) };
   pi.appendEntry(progressEntry, progress);
   Object.assign(snapshot, progress);
 }
@@ -45,6 +48,8 @@ export function latest(ctx: ExtensionContext): Snapshot | undefined {
     if (e.customType !== planEntry) continue;
     const plan = e.data as Snapshot;
     if (!plan || typeof plan.id !== 'string' || !Array.isArray(plan.prompts) || !plan.prompts.length ||
+      (plan.recipients !== undefined && (!Array.isArray(plan.recipients) || plan.recipients.length !== plan.prompts.length ||
+        plan.recipients.some(id => id !== null && (typeof id !== 'string' || !id)))) ||
       !plan.prompts.every(eligible) || !Number.isInteger(plan.total) || plan.total < 1 || plan.total > MAX_ITERATIONS ||
       plan.total % plan.prompts.length || typeof plan.notify !== 'boolean' || !Number.isInteger(plan.compactEvery) ||
       plan.compactEvery < 0 || plan.compactEvery > 200) return;

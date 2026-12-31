@@ -8,11 +8,14 @@ const conversation = 'Conversation', context = 'Context and caching', resources 
 const toggle = ['off', 'on'];
 type Field = { group: string; label: string; initial: string | number; global?: boolean;
   choices?: string[]; min?: number; max?: number; caption?: string; description?: string; warning?: string };
-export const autoReplyWarning = 'Posts can start a paid Main turn or steer a running turn. If any eligible participant enables extra rounds, the next Main reply can start another side round, independent of the sender. Additional rounds can incur charges.';
+export const autoReplyWarning = 'Posts can start a paid Main turn or steer a running turn. Each participant must enable unsolicited replies separately. A direct address can allow one reply. Additional rounds can incur charges.';
 export const fields = {
+  statusVisibility: { group: conversation, label: 'Participant status', initial: 'connected', global: true, choices: ['connected', 'activity or failure'], caption: 'Show status while connected or only during work and after a failure.' },
+  diagnosticDays: { group: resources, label: 'Diagnostic history (days)', initial: 30, global: true, min: 1, max: 3650 },
+  diagnosticMB: { group: resources, label: 'Diagnostic storage (MB)', initial: 100, global: true, min: 1, max: 1000 },
   trigger: { group: conversation, label: 'Main auto-reply', initial: 'off', choices: toggle,
     caption: 'Allow more side rounds after Main replies. Off does not block posts.', warning: autoReplyWarning },
-  followUps: { group: conversation, label: 'Auto-reply limit per exchange', initial: 1, global: true, min: 1, max: 99,
+  followUps: { group: conversation, label: 'Auto-reply limit per exchange', initial: 1, global: true, min: 1, max: 9999,
     caption: 'Limit side rounds, not the number of posts or Main calls.',
     description: 'Automatic calls count even after silence. At the limit, Pi blocks direct questions. Main handles other inputs alone. Each additional automatic speaker adds one such turn.' },
   replyTiming: { group: conversation, label: 'Main reply timing', initial: 'round complete', global: true,
@@ -29,6 +32,15 @@ export const fields = {
     caption: 'Address one participant at the start of a new exchange.' },
   addresses: { group: conversation, label: 'Address recognition', initial: 'names and @slots', global: true, choices: ['names and @slots', '@ only', '@slots only'],
     caption: 'Sets which forms work: Luna, @Luna or @A.' },
+  peerAddress: { group: conversation, label: 'Explicit peer addressing overrides auto-reply', initial: 'on', choices: toggle,
+    caption: 'Allow a direct peer request to enable one reply. Other limits still apply.' },
+  peerBlocking: { group: conversation, label: 'Peer exchanges block conversation progress', initial: 'off', choices: toggle,
+    caption: 'Wait for this recipient before the next automated prompt.' },
+  peerVisibility: { group: conversation, label: 'Peer messages in Main', initial: 'hidden', choices: ['hidden', 'context only', 'start Main'],
+    caption: 'The more restrictive setting of the sender and recipient applies.',
+    warning: 'Visible peer messages can expose text to Main. A new Main turn can incur charges.' },
+  audience: { group: conversation, label: 'Default recipients', initial: 'Main and peers', choices: ['Main and peers', 'Main only', 'peers only'],
+    caption: 'Use these recipients when the sender does not specify one.' },
   instructions: { group: conversation, label: 'Instructions (public only)', initial: '', max: 4000,
     caption: 'Guide public replies without changing private chats.' },
   format: { group: conversation, label: 'Public response format', initial: 'structured', choices: ['structured', 'plain text'],
@@ -54,7 +66,8 @@ export const fields = {
     description: 'Combined limit unless you add a reasoning budget. With a budget, this is the target for replies and generated tool calls.' },
   reasoningBudget: { group: resources, label: 'Reasoning tokens per call', initial: 0, min: 0, max: 131072,
     description: '0 keeps the existing combined limit and thinking level. For OpenRouter reasoning models, a positive value adds tokens to the limit and replaces the thinking level. The provider can adjust the split. This can increase cost.' },
-  timeout: { group: resources, label: 'Public timeout (seconds)', initial: 60, min: 1, max: 600 },
+  timeout: { group: resources, label: 'Public timeout (seconds)', initial: 600, min: 1, max: 600 },
+  compactionTimeout: { group: 'Compaction', label: 'Automatic compaction inactivity (seconds)', initial: 600, min: 1, max: 600 },
   privateTimeout: { group: resources, label: 'Private timeout (seconds)', initial: 120, min: 1, max: 600 },
   reads: { group: resources, label: 'File reads per request', initial: 1, min: 0, max: 8 },
   lines: { group: resources, label: 'Lines per file read', initial: 2000, min: 1, max: 2000 },

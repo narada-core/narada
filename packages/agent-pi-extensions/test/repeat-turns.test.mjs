@@ -278,8 +278,8 @@ test('repeat-cycle snapshots eligible inputs and replays them in order', async (
   assert.deepEqual(h.sent, ['first', 'second', 'first', 'second']);
 });
 
-function cycleSession(branch = [], library) {
-  const h = createHarness(undefined, library);
+function cycleSession(branch = [], library, events) {
+  const h = createHarness(events, library);
   h.context.sessionManager = { getSessionId: () => 'here', getBranch: () => [...branch, ...h.entries.map(({type, data}) => ({ type: 'custom', customType: type, data }))] };
   h.command = (name, args = '') => h.commands.get(`repeat-${name}`).handler(args, h.context);
   h.input = (text, source = 'interactive', images) => h.handlers.get('input')({ text, source, images }, h.context);
@@ -291,6 +291,159 @@ function cycleSession(branch = [], library) {
   };
   return h;
 }
+
+for (const closed of [false, true]) test(`read legacy cycle status without replay or migration (closed: ${closed})`, async () => {
+  const id = 'old-plan';
+  const branch = [
+    { type: 'custom', customType: 'narada:cycle-plan-v1', data: {
+      id, prompts: ['first', 'second'], total: 4, compactEvery: 0, notify: false, completed: 0, closed: false,
+    } },
+    { type: 'custom', customType: 'narada:cycle-progress-v1', data: { id, completed: 3, closed } },
+  ];
+  const before = structuredClone(branch), h = cycleSession(branch);
+  const screens = [];
+  h.context.hasUI = true;
+  h.context.mode = 'tui';
+  h.context.ui.select = async title => { screens.push(title); return 'Close'; };
+  await h.handlers.get('session_start')({}, h.context);
+  await h.command('status');
+  assert.match(h.notifications.at(-1).message, closed ? /Cycle stopped/ : /Interrupted cycle/);
+  assert.match(screens.at(-1), /3\/4 completed\nCycle 2\/2 · Prompt 2\/2/);
+  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.context.sessionManager.getBranch(), before);
+});
+
+for (const phase of ['Main', 'participant work', 'queued input', 'scheduled compaction']) {
+  test(`branch switch during ${phase} prevents a stale repeat dispatch`, async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const events = new EventEmitter(), h = cycleSession([], undefined, events);
+    const work = Promise.withResolvers();
+    let compaction, queued = false;
+    h.context.compact = options => { compaction = options; };
+    h.context.hasPendingMessages = () => queued;
+    await h.input('first'); await h.input('second');
+    await h.command('cycle', phase === 'scheduled compaction' ? '2 1 --compact-every 1' : '2 1');
+    if (phase === 'scheduled compaction') {
+      // Make the old branch large enough to start compaction.
+      h.context.sessionManager.getBranch = () => ['first', 'x'.repeat(120000)].map((content, i) => ({
+        type: 'message', id: String(i), parentId: i ? '0' : null, message: { role: 'user', content, timestamp: i },
+      }));
+    }
+    if (phase === 'participant work') events.emit('narada:participant-work', work.promise);
+    queued = phase === 'queued input';
+    if (phase === 'Main') await h.handlers.get('agent_start')({}, h.context);
+    else await completeIteration(h, 'done');
+    if (phase === 'scheduled compaction') assert.ok(compaction);
+    assert.deepEqual(h.sent, ['first']);
+    h.context.sessionManager.getBranch = () => [];
+    await h.handlers.get('session_tree')({ oldLeafId: 'old', newLeafId: 'new' }, h.context);
+    const boundary = h.entries.length;
+    queued = false;
+    work.resolve();
+    compaction?.onComplete({});
+    if (phase === 'Main') {
+      await h.handlers.get('message_end')({ message: { role: 'assistant', content: [{ type: 'text', text: 'late' }] } }, h.context);
+      await h.handlers.get('agent_settled')({}, h.context);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(30000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.sent, ['first']);
+    assert.equal(h.entries.slice(boundary).some(e => e.type === 'narada:cycle-progress-v1'), false);
+  });
+}
+
+test('the last response does not close the conversation with queued Main input', async () => {
+  const h = cycleSession();
+  await h.input('final');
+  await h.command('cycle', '1 1');
+  h.context.hasPendingMessages = () => true;
+  await completeIteration(h, 'done');
+  const progress = () => h.entries.filter(e => e.type === 'narada:cycle-progress-v1');
+  assert.deepEqual(progress().map(e => [e.data.phase, e.data.completed, e.data.closed]), [['recipient', 1, false]]);
+  h.context.hasPendingMessages = () => false;
+  await completeIteration(h, 'queued reply');
+  assert.deepEqual(progress().map(e => [e.data.phase, e.data.completed, e.data.closed]), [['recipient', 1, false], ['conversation', 1, true]]);
+  assert.deepEqual(h.sent, ['final']);
+});
+
+test('a stop marker still waits for the queued conversation and prevents another step', async () => {
+  const h = cycleSession();
+  await h.input('same'); await h.command('cycle', '1 2');
+  h.context.hasPendingMessages = () => true;
+  await completeIteration(h, 'done [REPEAT_STOP]');
+  const records = () => h.entries.filter(e => e.type === 'narada:cycle-progress-v1').map(e => e.data);
+  assert.deepEqual(records().map(c => c.phase), ['recipient']);
+  h.context.hasPendingMessages = () => false;
+  await completeIteration(h, 'follow-up');
+  assert.deepEqual(records().map(c => c.phase), ['recipient', 'conversation', 'stopped']);
+  assert.deepEqual(h.sent, ['same']);
+});
+
+test('tool text and a provider error do not count as a final response', async () => {
+  const h = cycleSession();
+  await h.input('test'); await h.command('cycle', '1 1');
+  await h.handlers.get('agent_start')({}, h.context);
+  const messages = ['toolUse', 'error'].map(stopReason => ({ role: 'assistant', stopReason, content: [{ type: 'text', text: 'partial' }] }));
+  for (const message of messages) await h.handlers.get('message_end')({ message }, h.context);
+  await h.handlers.get('agent_end')({ messages }, h.context);
+  await h.handlers.get('agent_settled')({}, h.context);
+  assert.equal(h.entries.some(e => e.type === 'narada:cycle-progress-v1'), false);
+});
+
+test('a cycle waits for intervening participant work and advances exactly once', async () => {
+  const events = new EventEmitter();
+  const h = cycleSession([], undefined, events);
+  const statuses = [];
+  h.context.ui.setStatus = (_, value) => statuses.push(value);
+  await h.input('first'); await h.input('second');
+  await h.command('cycle', '2 1');
+  const work = Promise.withResolvers();
+  events.emit('narada:participant-work', work.promise);
+  await completeIteration(h, 'ok');
+  assert.deepEqual(h.sent, ['first']);
+  assert.match(statuses.at(-1), /Waiting for participant work/);
+  work.resolve();
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.deepEqual(h.sent, ['first', 'second']);
+  await completeIteration(h, 'done');
+});
+
+test('the idle monitor recovers a missed wake from a saved checkpoint without replay', async t => {
+  // Hold the normal 250 ms wake. Only the independent monitor can advance.
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const h = cycleSession();
+  await h.input('first'); await h.input('second');
+  await h.command('cycle', '2 1');
+  h.context.hasPendingMessages = () => true;
+  await completeIteration(h, 'ok');
+  assert.deepEqual(h.sent, ['first']);
+  t.mock.timers.tick(30000);
+  assert.deepEqual(h.sent, ['first']);
+  h.context.hasPendingMessages = () => false;
+  t.mock.timers.tick(15000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.sent, ['first', 'second']);
+  await completeIteration(h, 'done');
+});
+
+test('an unconfirmed dispatch pauses only after sustained idle and remains resumable', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const h = cycleSession();
+  await h.input('first'); await h.input('second');
+  await h.command('cycle', '2 1');
+  h.context.isIdle = () => false;
+  t.mock.timers.tick(30000);
+  assert.equal(h.entries.at(-1).data.active, true);
+  h.context.isIdle = () => true;
+  t.mock.timers.tick(15000);
+  assert.equal(h.entries.at(-1).data.active, false);
+  assert.match(h.notifications.at(-1).message, /unconfirmed.*repeat-resume/);
+  assert.deepEqual(h.sent, ['first']);
+  await h.command('resume');
+  assert.deepEqual(h.sent, ['first', 'first']);
+  await h.command('cancel');
+});
 
 test('only started operator submissions count when Pi supplies receipts', async () => {
   const h = cycleSession(), receipt = {};

@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { setImmediate as settle } from 'node:timers/promises';
 import register from '../extensions/participants.ts';
 import registerRepeat from '../extensions/repeat-turns.ts';
+import registerReadiness from '../extensions/readiness.ts';
+import { readiness } from '../extensions/readiness-client.ts';
 import registerIdle from '../extensions/idle-compaction.ts';
 import { trackSubmissions } from '../extensions/recent-slash-commands.ts';
 import registerAuto from '../extensions/auto-compact.ts';
@@ -102,11 +104,11 @@ function consecutive(t, rounds, reply, hooks = {}) {
 function setup(t, reply, hooks = {}) {
   const dir = hooks.dir ?? mkdtempSync(join(tmpdir(), 'native-participants-'));
   const handlers = new Map(), posts = [], requests = [], notices = [], prompts = [];
-  let command, dm, resolver, approve = true;
+  let command, dm, inspect, resolver, approve = true;
   const entries = [], renderers = new Map();
   const ctx = {
     cwd: dir, hasUI: true, mode: 'tui', isIdle: () => true,
-    sessionManager: { getSessionId: () => 'test', getEntries: () => entries },
+    sessionManager: { getSessionId: () => 'test', getEntries: () => entries, getSessionFile: () => hooks.persistent ? join(dir, 'session.jsonl') : undefined },
     getContextUsage: () => ({ tokens: 100, contextWindow: 1000 }),
     ui: { setWidget(key, lines) { if (key === 'narada:participant-round') this.round = lines?.join('\n'); }, theme: { fg: (color, text) => `<${color}>${text}</${color}>` }, input: async () => undefined, notify: text => notices.push(text), confirm: async (title, body) => { prompts.push([title, body]); return approve; } },
     modelRegistry: {
@@ -130,6 +132,7 @@ function setup(t, reply, hooks = {}) {
     events,
     getCommands: () => [{ name: 'snippet', source: 'prompt' }, { name: 'participants', source: 'extension' }],
     registerEntryRenderer: (type, render) => renderers.set(type, render),
+    registerMessageRenderer: hooks.stock ? () => {} : undefined,
     sendUserMessage: (text, { onSubmission, ...options }) => {
       hooks.beforeSend?.(text);
       const submissionReceipt = Object.freeze({});
@@ -149,6 +152,7 @@ function setup(t, reply, hooks = {}) {
     on: (event, handle) => handlers.set(event, handle),
     registerToolRenderer: fn => { resolver = fn; },
     registerCommand: (name, spec) => {
+      if (name === 'diagnostics') { inspect = args => spec.handler(args, ctx); return; }
       if (name === 'dm') dm = args => spec.handler(args, ctx);
       else { assert.equal(name, 'participants'); command = args => spec.handler(args, ctx); }
     },
@@ -248,17 +252,22 @@ function setup(t, reply, hooks = {}) {
     assert.deepEqual(steps, []);
     return screens;
   }
-  return { dir, ctx, entries, renderers, mainInputs, ui: ctx.ui, dm, menu, idle: compactionMenu, auto: compactionMenu, events, command, posts, requests, notices, prompts, fire, exchange, submit, resolver, manage, tools: () => tools, reject: () => { approve = false; } };
+  return { dir, ctx, entries, renderers, mainInputs, ui: ctx.ui, dm, inspect, menu, idle: compactionMenu, auto: compactionMenu, events, command, posts, requests, notices, prompts, fire, exchange, submit, resolver, manage, tools: () => tools, reject: () => { approve = false; } };
 }
 
 // Run the repeat settlement hook first. The native terminal probe loads participants first.
-async function repeatSession(t, reply) {
-  const h = setup(t, reply);
+async function repeatSession(t, reply, { models = 'local/one', defaults, createSessions, persistent } = {}) {
+  const h = setup(t, reply, { createSessions, persistent });
+  if (defaults) sessionDefaults(h.dir, 'test').save(defaults);
   await h.fire('session_start');
-  await h.command('connect local/one');
+  await h.command(`connect ${models}`);
   const commands = new Map(), handlers = new Map(), sent = [];
   let start;
-  registerRepeat({ events: h.events, appendEntry() {}, sendUserMessage: text => { sent.push(text); start = AsyncLocalStorage.snapshot(); },
+  const checkpoints = [], retries = [];
+  registerRepeat({ events: h.events, appendEntry(type, data) {
+    if (type === 'narada:cycle-progress-v1') checkpoints.push(data);
+    if (type === 'narada:cycle-retry-v1') retries.push(data);
+  }, sendUserMessage: text => { sent.push(text); start = AsyncLocalStorage.snapshot(); },
     on: (name, fn) => handlers.set(name, fn), registerCommand: (name, spec) => commands.set(name, spec.handler) });
   const ctx = { ...h.ctx, mode: 'sdk', sessionManager: { ...h.ctx.sessionManager, getBranch: () => [] }, isIdle: () => true, ui: { ...h.ui, setStatus() {} } };
   const run = (args = '2 check scope') => commands.get('repeat')(args, ctx);
@@ -280,11 +289,30 @@ async function repeatSession(t, reply) {
     ctx.sessionManager.getBranch = () => prompts.map(data => ({ type: 'custom', customType: 'narada:cycle-input-v1', data }));
     await commands.get('repeat-cycle')(`${prompts.length} ${cycles} --yes`, ctx);
   }
-  return { ...h, sent, run, runCycle, complete, startRepeat: () => handlers.get('session_start')({}, ctx), cancel: () => commands.get('repeat-cancel')('', ctx) };
+  return { ...h, sent, checkpoints, retries, run, runCycle, complete, startRepeat: () => handlers.get('session_start')({}, ctx), cancel: () => commands.get('repeat-cancel')('', ctx) };
+}
+
+for (const execution of ['sequential', 'parallel']) for (const followUps of [1, 2]) {
+  test(`repeat and operator reserve the same Main-only inputs (${execution}, limit ${followUps})`, async t => {
+    const results = [];
+    const prompts = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'];
+    for (const cycle of [false, true]) {
+      const h = await repeatSession(t, silent, { models: 'local/one local/two', defaults: { trigger: 'on', execution, followUps } });
+      if (cycle) await h.runCycle(prompts, 1);
+      for (const prompt of prompts) {
+        if (cycle) { assert.equal(h.sent.at(-1), prompt); await h.complete(); }
+        else await h.submit(prompt);
+      }
+      results.push(h.requests.map(r => [r.actor, r.messages[0].text, r.earlierPublicInputs]));
+    }
+    assert.deepEqual(results[0], results[1]);
+    assert.deepEqual(results[1].filter(([id]) => id === 'A').map(([, input]) => input),
+      followUps === 1 ? ['one', 'four', 'seven'] : ['one', 'two', 'six', 'seven']);
+  });
 }
 
 test('each cycle step delivers the current prompt and Main reply once, including the final step', async t => {
-  const h = await repeatSession(t, silent);
+  const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 4 } });
   await h.runCycle(['review', 'repair'], 2);
   for (const prompt of ['review', 'repair', 'review', 'repair']) {
     assert.equal(h.sent.at(-1), prompt);
@@ -297,7 +325,7 @@ test('each cycle step delivers the current prompt and Main reply once, including
 });
 
 test('repeat waits through the final turn and releases the prompt for later ordinary input', async t => {
-  const h = await repeatSession(t, silent);
+  const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 5 } });
   await h.run('5 check scope');
   for (let i = 1; i <= 5; i++) {
     assert.equal(h.sent.length, i);
@@ -317,8 +345,103 @@ test('repeat waits through the final turn and releases the prompt for later ordi
   assert.equal(h.sent.length, 6);
 });
 
-test('identical ordinary input cannot claim a repeat dispatch', async t => {
+test('direct repeat requests do not start Main and use the operator reservation rule', async t => {
   const h = await repeatSession(t, silent);
+  await h.runCycle(['@A first', '@A reserved', 'next Main'], 1);
+  assert.deepEqual(h.requests.map(r => r.messages), [[{ author: 'O', text: '@A first' }]]);
+  assert.deepEqual(h.sent, ['next Main']);
+  assert.deepEqual(h.checkpoints.filter(e => e.phase === 'recipient').map(e => e.outcome), ['intentional silence', 'limit']);
+  assert.match(h.notices.join(' '), /Auto-reply limit reached/);
+  await h.complete();
+  assert.equal(h.requests.at(-1).messages[0].text, 'next Main');
+});
+
+for (const [command, outcome] of [['delivery deny O A', 'prohibited'], ['pause A', 'unavailable']]) {
+  test(`direct cycle records ${outcome} without redirecting to Main`, async t => {
+    const h = await repeatSession(t, silent);
+    await h.command(command);
+    await h.runCycle(['@A private target'], 1);
+    assert.deepEqual(h.sent, []);
+    assert.deepEqual(h.requests, []);
+    assert.deepEqual(h.checkpoints.map(c => [c.phase, c.closed, c.outcome]), [['recipient', false, outcome], ['conversation', true, undefined]]);
+  });
+}
+
+test('two direct timeouts update only the original step after the cycle closes', { timeout: 6000 }, async t => {
+  const late = Promise.withResolvers();
+  t.after(() => late.resolve(silent()));
+  const h = await repeatSession(t, () => late.promise, { defaults: { timeout: 1 } });
+  await h.runCycle(['@A check'], 1);
+  assert.equal(h.checkpoints[0].outcome, 'retry pending');
+  assert.equal(h.checkpoints[1].closed, true);
+  for (let i = 0; i < 100 && !h.retries.length; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(h.retries, [{ id: h.checkpoints[0].id, step: 1, outcome: 'retry timed out' }]);
+  assert.equal(h.checkpoints.length, 2);
+  assert.equal(h.requests.length, 2);
+});
+
+test('Main response is saved before participant work, and conversation closure waits', async t => {
+  const started = Promise.withResolvers(), reply = Promise.withResolvers();
+  t.after(() => reply.resolve(silent()));
+  const h = await repeatSession(t, () => { started.resolve(); return reply.promise; });
+  await h.runCycle(['final'], 1);
+  const work = h.complete();
+  await started.promise;
+  assert.deepEqual(h.checkpoints.map(c => [c.phase, c.completed, c.closed]), [['recipient', 1, false]]);
+  reply.resolve(silent()); await work; await settle();
+  assert.deepEqual(h.checkpoints.map(c => [c.phase, c.completed, c.closed]), [['recipient', 1, false], ['conversation', 1, true]]);
+});
+
+test('a direct retry and an identical deferred step have separate outcomes', { timeout: 6000 }, async t => {
+  let calls = 0;
+  const started = Promise.withResolvers(), retry = Promise.withResolvers();
+  t.after(() => retry.resolve({ stopReason: 'toolUse', content: silent() }));
+  const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 6 }, createSessions: () => ({
+    close() {}, reset() {}, async run() {
+      if (++calls === 1) return { stopReason: 'error', errorMessage: 'HTTP 503', content: [] };
+      if (calls === 2) { started.resolve(); return retry.promise; }
+      return { stopReason: 'toolUse', content: silent() };
+    },
+  }) });
+  const running = h.runCycle(['@A same', '@A same', 'final'], 1);
+  await started.promise; await settle();
+  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.checkpoints.map(c => [c.completed, c.phase]), [[1, 'recipient'], [1, 'conversation']]);
+  assert.equal(h.checkpoints[0].outcome, 'retry pending');
+  retry.resolve({ stopReason: 'toolUse', content: silent() });
+  await running; await settle();
+  assert.deepEqual(h.retries, [{ id: h.checkpoints[0].id, step: 1, outcome: 'intentional silence' }]);
+  assert.deepEqual(h.checkpoints.filter(c => c.phase === 'recipient').map(c => c.outcome), ['retry pending', 'intentional silence']);
+  assert.deepEqual(h.sent, ['final']);
+  await h.complete();
+});
+
+test('direct repeat delivery uses the original identity after a rename', async t => {
+  const h = await repeatSession(t, silent, { models: 'local/one local/two', defaults: { trigger: 'on', followUps: 5 } });
+  await h.command('name A Luna');
+  await h.runCycle(['start', 'Luna, check'], 1);
+  await h.command('name A First');
+  await h.command('name B Luna');
+  await h.complete();
+  assert.deepEqual(h.sent, ['start']);
+  assert.equal(h.requests.at(-1).actor, 'A');
+  assert.deepEqual(h.requests.at(-1).messages, [{ author: 'O', text: 'Luna, check' }]);
+});
+
+test('a repeat prompt uses the session auto-reply limit instead of forcing one round', async t => {
+  const h = await repeatSession(t, silent);
+  await h.command('auto-reply A on');
+  await h.menu('Session settings', 'Conversation', 'Auto-reply limit', 'Edit', '9999');
+  await h.runCycle(['review'], 1);
+  await h.complete();
+  assert.equal(h.requests.length, 1);
+  await h.submit('@A check again', 'interactive');
+  assert.equal(h.requests.length, 2);
+  assert.ok(!h.notices.some(text => text.includes('Auto-reply limit reached')));
+});
+
+test('identical ordinary input cannot claim a repeat dispatch', async t => {
+  const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 2 } });
   await h.run('1 same');
   await h.submit(h.sent[0], 'extension');
   assert.equal(h.requests[0].messages[0].text, h.sent[0]);
@@ -353,32 +476,179 @@ test('an editor interrupt during the participant wait stops repeat dispatch', as
   assert.equal(h.sent.length, 1);
 });
 
-test('participant timeout releases repeat and a late reply cannot publish', { timeout: 5000 }, async t => {
-  const late = Promise.withResolvers();
-  const h = await repeatSession(t, () => late.promise);
-  await h.menu('Default settings', 'Resource limits', 'Public timeout', 'Edit', '1');
-  await h.run();
+for (const [runs, priority] of [[1, 'least recently served'], [2, 'list order'], [3, 'least recently served'], [0, 'list order']]) {
+  test(`three participants: ${runs} side turns, ${priority}`, async t => {
+    const h = await repeatSession(t, silent, { models: 'local/one local/one local/one',
+      defaults: { execution: 'parallel', trigger: 'on', followUps: 9999, runs, priority } });
+    await h.runCycle(['review', 'repair'], 2);
+    const rounds = [];
+    for (const prompt of ['review', 'repair', 'review', 'repair']) {
+      assert.equal(h.sent.at(-1), prompt);
+      const start = h.requests.length;
+      await h.complete();
+      const actors = h.requests.slice(start).map(r => r.actor);
+      assert.equal(actors.length, runs || 3);
+      assert.equal(new Set(actors).size, actors.length);
+      rounds.push(actors.sort().join(''));
+    }
+    if (runs === 1) assert.deepEqual(rounds, ['A', 'B', 'C', 'A']);
+    if (runs === 2) assert.deepEqual(rounds, ['AB', 'AB', 'AB', 'AB']);
+    assert.equal(h.sent.length, 4);
+    assert.deepEqual(h.posts, []);
+  });
+}
+
+for (const publishers of ['A', 'ABC']) test(`three participants: ${publishers} publish on each cycle step`, async t => {
+  const h = await repeatSession(t, ({ actor }) => publishers.includes(actor) ? `post-${actor}` : silent(),
+    { models: 'local/one local/one local/one', defaults: { execution: 'parallel', trigger: 'on', followUps: 4 } });
+  await h.runCycle(['review', 'repair'], 2);
+  for (const prompt of ['review', 'repair', 'review', 'repair']) {
+    assert.equal(h.sent.at(-1), prompt);
+    const start = h.posts.length;
+    await h.complete();
+    assert.deepEqual(h.posts.slice(start).map(p => p.message.content ?? p.message).sort(),
+      [...publishers].map(actor => `post-${actor}`));
+  }
+  assert.equal(h.sent.length, 4);
+});
+
+for (const stalled of ['ABC', 'B']) test(`Grothendieck: parallel cycle with stalled ${stalled}`, { timeout: 10000 }, async t => {
+  const barrier = Promise.withResolvers(), late = Promise.withResolvers();
+  const signals = new Map();
+  t.after(() => { barrier.resolve(); late.resolve('stale'); });
+  const h = await repeatSession(t, async ({ actor }, signal) => {
+    if (signals.has(actor)) return silent(); // The independent retry has its own response.
+    signals.set(actor, signal);
+    // The scheduler also aborts the signal on normal turn cleanup.
+    if (signals.size === 3) barrier.resolve();
+    await barrier.promise;
+    return stalled.includes(actor) ? late.promise : silent();
+  }, { models: 'local/one local/one local/one',
+    defaults: { execution: 'parallel', trigger: 'on', followUps: 9999, timeout: 1 } });
+  await h.runCycle(['first', 'second'], 1);
   await h.complete();
-  assert.match(h.ui.round, /Round 1 complete.*timed out/);
-  assert.equal(h.sent.length, 2);
-  late.resolve('too late');
+  assert.deepEqual([...signals.keys()].sort(), ['A', 'B', 'C']);
+  assert.equal(new Set(signals.values()).size, 3);
+  for (const [actor, signal] of signals) {
+    assert.equal(signal.reason?.message, stalled.includes(actor) ? 'Turn timed out' : 'Turn closed', actor);
+  }
+  assert.deepEqual(h.sent, ['first', 'second']);
+  late.resolve('stale');
   await settle();
   assert.deepEqual(h.posts, []);
+  assert.deepEqual(h.sent, ['first', 'second']);
   await h.complete(true);
 });
 
-test('all conversation settings have muted captions and the auto-reply limit accepts 1–99', async t => {
+test('a background retry blocks readiness only when its stock Pi post awaits delivery', async t => {
+  const retry = Promise.withResolvers();
+  let calls = 0;
+  const h = setup(t, silent, { stock: true, createSessions: () => ({
+    close() {}, reset() {}, async run() {
+      if (++calls === 1) return { stopReason: 'error', errorMessage: 'HTTP 503', content: [] };
+      return retry.promise;
+    },
+  }) });
+  const handlers = {}, pi = { events: h.events, on: (key, fn) => { handlers[key] = fn; }, registerCommand() {} };
+  registerReadiness(pi);
+  const ctx = { ...h.ctx, hasPendingMessages: () => false, sessionManager: { getBranch: () => [] }, ui: { setStatus() {} } };
+  handlers.session_start({}, ctx);
+  t.after(() => handlers.session_shutdown());
+  const gate = readiness(pi, 'Schedule');
+  await h.command('connect local/one');
+  await h.exchange('first'); await settle();
+  assert.equal(calls, 2);
+  assert.ok(gate.ready(ctx));
+  retry.resolve({ stopReason: 'toolUse', content: [call('publish', { text: 'answer' })] });
+  await settle();
+  assert.equal(h.posts.length, 1);
+  assert.equal(gate.ready(ctx), false);
+  h.fire('message_start', { message: { ...h.posts[0].message, role: 'custom' } });
+  assert.ok(gate.ready(ctx));
+});
+
+test('participant timeout releases repeat and a late reply cannot publish', { timeout: 5000 }, async t => {
+  const late = Promise.withResolvers();
+  const retry = Promise.withResolvers(), calls = [];
+  const h = await repeatSession(t, ({ messages }) => {
+    calls.push(messages.map(m => m.text));
+    if (calls.length === 1) return late.promise;
+    if (calls.length === 2) return retry.promise;
+    return silent();
+  }, { defaults: { trigger: 'on', followUps: 3 } });
+  await h.menu('Default settings', 'Resource limits', 'Public timeout', 'Edit', '1');
+  await h.runCycle(['first', 'second', 'third'], 1);
+  await h.complete();
+  assert.match(h.ui.round, /Round 1 complete.*timed out/);
+  assert.deepEqual(h.sent, ['first', 'second']);
+  await h.complete();
+  assert.deepEqual(h.sent, ['first', 'second', 'third']);
+  late.resolve('too late');
+  await settle();
+  assert.deepEqual(h.posts, []);
+  assert.deepEqual(calls, [['first', 'Main reply'], ['first', 'Main reply']]);
+  retry.resolve('retry succeeded');
+  await settle();
+  assert.deepEqual(h.posts.map(p => p.message.content), ['retry succeeded']);
+  assert.deepEqual(calls.slice(2), [['second', 'Main reply']]);
+  assert.deepEqual(h.sent, ['first', 'second', 'third']);
+  await h.complete(true);
+});
+
+for (const timeoutFirst of [true, false]) test(`provider error and timeout share one retry (timeout first: ${timeoutFirst})`, { timeout: 6000 }, async t => {
+  const calls = [], late = Promise.withResolvers(), delivered = Promise.withResolvers();
+  t.after(() => late.resolve({ stopReason: 'toolUse', content: [call('publish', { text: 'stale' })] }));
+  const h = await repeatSession(t, silent, { defaults: { timeout: 1, trigger: 'on', followUps: 2 }, createSessions: () => ({
+    close() {}, reset() {}, async run({ content }) {
+      calls.push(JSON.parse(content).messages[0].text);
+      if (calls.at(-1) === 'second') {
+        delivered.resolve();
+        return { stopReason: 'toolUse', content: silent() };
+      }
+      if (calls.length === (timeoutFirst ? 1 : 2)) return late.promise;
+      return { stopReason: 'error', errorMessage: 'HTTP 503', content: [] };
+    },
+  }) });
+  await h.runCycle(['first', 'second'], 1);
+  await h.complete();
+  await h.complete();
+  await delivered.promise;
+  await settle();
+  assert.deepEqual(calls, ['first', 'first', 'second']);
+  assert.deepEqual(h.posts, []);
+});
+
+test('a provider retry during format correction does not restart the format allowance', async t => {
+  const channels = [];
+  const h = await repeatSession(t, silent, { defaults: { invalid: 'retry once' }, createSessions: () => ({
+    close() {}, reset() {}, async run({ channel }) {
+      channels.push(channel);
+      if (channels.length === 2) return { stopReason: 'error', errorMessage: 'HTTP 503', content: [] };
+      return { stopReason: 'stop', content: [{ type: 'text', text: 'invalid' }] };
+    },
+  }) });
+  await h.run('1 check');
+  await h.complete();
+  await settle();
+  assert.deepEqual(channels, ['public', 'retry', 'retry']);
+  assert.deepEqual(h.posts, []);
+});
+
+test('all conversation settings have muted captions and the auto-reply limit accepts 1–9999', async t => {
   const h = setup(t, silent);
   const edit = value => h.menu('Session settings', 'Conversation', 'Auto-reply limit', 'Edit', value);
   const screens = await edit('99');
   const defaults = await h.menu('Default settings', 'Conversation', 'Back');
   const rows = [screens, defaults].flatMap(list => list.find(s => s.title.endsWith('› Conversation')).items.slice(0, -1));
-  assert.equal(rows.length, 12);
+  assert.equal(rows.length, 17);
+  assert.ok(rows.some(row => row.startsWith('Participant status')));
   assert.ok(rows.some(row => row.startsWith('Require response')));
   for (const row of rows) assert.match(row, / — <muted>.+<\/muted>$/);
   assert.equal(sessionDefaults(h.dir, 'test').values.followUps, 99);
-  await edit('100');
-  assert.equal(sessionDefaults(h.dir, 'test').values.followUps, 99);
+  await edit('9999');
+  assert.equal(sessionDefaults(h.dir, 'test').values.followUps, 9999);
+  await edit('10000');
+  assert.equal(sessionDefaults(h.dir, 'test').values.followUps, 9999);
   await edit('1');
   assert.equal(sessionDefaults(h.dir, 'test').values.followUps, 1);
 });
@@ -507,6 +777,140 @@ test('file access shows the current value and does not grant access on entry', a
   await h.menu('A (', 'File access: On', 'On');
   assert.equal(h.prompts.length, before + 1);
   assert.match(h.prompts.at(-1)[1], /participant post can trigger a file read/);
+});
+
+for (const fail of [false, true]) test(`threshold summary releases repeat and combines pending inputs (failure: ${fail})`, { timeout: 6000 }, async t => {
+  const release = Promise.withResolvers(), combined = Promise.withResolvers();
+  t.after(() => release.resolve('cancelled'));
+  const calls = [], posted = [];
+  let attempts = 0;
+  const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 4 }, models: 'local/one local/two', createSessions: () => ({
+    close() {}, reset() {}, async run({ actor, content, deferCompaction }) {
+      const rows = JSON.parse(content).messages.map(m => m.text);
+      calls.push([actor, rows]);
+      if (actor === 'A' && rows[0] === 'first') {
+        deferCompaction();
+        return { stopReason: 'toolUse', content: [{ type: 'toolCall', name: 'publish', arguments: { text: 'accepted' } }] };
+      }
+      if (actor === 'A') combined.resolve(rows);
+      return { stopReason: 'toolUse', content: silent() };
+    },
+    async compact() {
+      attempts++;
+      posted.push(h.posts.length);
+      return release.promise;
+    },
+  }) });
+  await h.runCycle(['first', 'second', 'third'], 1);
+  for (let n = 0; n < 3; n++) await h.complete();
+  assert.deepEqual(h.sent, ['first', 'second', 'third']);
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual(posted, [1]);
+  assert.deepEqual(calls.map(([id]) => id), ['A', 'B', 'B', 'B']);
+  release.resolve(fail ? 'compaction failed' : 'compacted');
+  if (fail) {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 2);
+    assert.ok(h.notices.some(s => s.includes('paused: compaction failed. 4 pending')));
+    h.ui.select = async () => undefined;
+    await h.command('resume A');
+    assert.equal(calls.length, 4);
+    h.ui.select = async (_, items) => items[1];
+    await h.command('resume A');
+  }
+  assert.deepEqual(await combined.promise, ['second', 'Main reply', 'third', 'Main reply']);
+  assert.equal(h.posts.length, 1);
+  assert.equal(calls.length, 5);
+});
+
+test('status and history keep the response, both compaction attempts and the original prompt reference', async t => {
+  const h = await repeatSession(t, silent, { persistent: true, defaults: { trigger: 'on' }, createSessions: () => ({
+    close() {}, reset() {}, publicContextPercent: () => 48,
+    async run({ deferCompaction }) {
+      deferCompaction('threshold');
+      return { stopReason: 'toolUse', content: silent() };
+    },
+    async compact(...args) {
+      args[7]('rate-limit');
+      return 'compaction failed';
+    },
+  }) });
+  await h.runCycle(['private-test-prompt', 'second'], 1);
+  await h.complete();
+  await new Promise(resolve => setImmediate(resolve));
+  await h.command('status');
+  assert.match(h.notices.at(-1), /response silent · compaction failed · Paused .*context 48%/);
+  await h.inspect('actor=A operation=compaction failure=rate-limit prompt=1');
+  const rows = h.notices.at(-1).split('\n');
+  assert.equal(rows.length, 2);
+  for (const [i, row] of rows.entries()) {
+    assert.match(row, /failure=rate-limit cycle=[a-f0-9-]+ prompt=1$/);
+    assert.ok(row.includes(`compaction #${2-i} failed Background`));
+    assert.doesNotMatch(row, /private-test-prompt/);
+  }
+});
+
+test('pending delivery rechecks restrictions and excludes inputs received during a pause', { timeout: 6000 }, async t => {
+  const calls = [], release = Promise.withResolvers();
+  const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 3 }, createSessions: () => ({
+    close() {}, reset() {}, async run({ content, deferCompaction }) {
+      calls.push(JSON.parse(content).messages.map(m => m.text));
+      if (calls.length === 1) deferCompaction('threshold');
+      return { stopReason: 'toolUse', content: silent() };
+    },
+    async compact() { return release.promise; },
+  }) });
+  await h.runCycle(['first', 'pending', 'paused'], 1);
+  await h.complete();
+  await h.complete();
+  await h.command('pause A');
+  release.resolve('cancelled');
+  await h.complete();
+  await h.command('delivery deny P A');
+  await h.command('resume A');
+  await settle();
+  assert.deepEqual(calls, [['first', 'Main reply'], ['pending']]);
+});
+
+test('overflow combines old and new inputs once and pauses on a second overflow', { timeout: 6000 }, async t => {
+  const release = Promise.withResolvers(), calls = [];
+  let summaries = 0;
+  const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 2 }, createSessions: () => ({
+    close() {}, reset() {}, async run({ content, deferCompaction }) {
+      calls.push(JSON.parse(content).messages.map(m => m.text));
+      deferCompaction('overflow');
+      return { stopReason: 'error', content: [], errorMessage: 'Your messages resulted in 65000 tokens.' };
+    },
+    async compact() { summaries++; return release.promise; },
+  }) });
+  await h.runCycle(['first', 'second'], 1);
+  await h.complete();
+  await h.complete();
+  assert.equal(calls.length, 1);
+  release.resolve('compacted');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['first', 'Main reply'], ['first', 'Main reply', 'second', 'Main reply']]);
+  assert.equal(summaries, 1);
+  assert.ok(h.notices.some(s => s.includes('paused: context overflow. Required: 65000 tokens')));
+  assert.deepEqual(h.posts, []);
+});
+
+test('public compaction uses its own inactivity setting and timeout label', { timeout: 5000 }, async t => {
+  const h = setup(t, silent, { createSessions: () => ({
+    close() {}, reset() {}, async run({ startActivity, options }) {
+      startActivity('compaction');
+      await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+      options.signal.throwIfAborted();
+    },
+  }) });
+  await h.command('connect local/one');
+  await h.menu('A (', 'Compaction', 'Automatic compaction inactivity (seconds): 600', 'Edit', '1');
+  const work = [];
+  h.events.on('narada:participant-work', completion => work.push(completion));
+  await h.exchange('summarize');
+  await Promise.all(work);
+  assert.match(h.ui.round, /compaction timed out/);
+  assert.deepEqual(h.posts, []);
 });
 
 test('Compact now explains a short history before it offers another attempt', async t => {
@@ -1494,7 +1898,7 @@ for (const early of [false, true]) {
     h.fire('message_end', { message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'next' }] } });
     await h.fire('agent_settled');
     await settle();
-    assert.equal(h.requests.length, 4);
+    assert.deepEqual(h.requests.slice(2).map(r => r.actor), ['B'], 'B cannot enable A');
     for (const r of h.requests.slice(2)) {
       assert.deepEqual(r.messages, [{ author: 'B', text: 'from B' }, { author: 'P', text: 'next' }]);
       assert.deepEqual(r.newOperatorIndexes, []);
@@ -1692,7 +2096,7 @@ test('session controls and participant defaults reset independently; settings gr
   const participant = await h.menu('A (', 'Settings', 'Back');
   assert.deepEqual(defaults[0].items, participant[1].items);
   await h.menu('A (', 'Settings', 'Resource limits', 'Output tokens per call: 4000 [Inherited]', 'Back',
-    'Public timeout (seconds): 60 [Inherited]', 'Back', 'Private timeout (seconds): 120 [Inherited]', 'Back');
+    'Public timeout (seconds): 600 [Inherited]', 'Back', 'Private timeout (seconds): 120 [Inherited]', 'Back');
   await h.menu('Session settings', 'Conversation', 'Side turns', 'Edit', '4');
   await h.menu('Default settings', 'Compaction', 'Compact on threshold', 'Edit', '77');
   await h.menu('A (', 'Settings', 'Compaction', 'Compact on threshold: 77% [Inherited]', 'Back');
@@ -1710,6 +2114,17 @@ test('round status distinguishes failed requests and drafts from silence', async
   await h.exchange('start');
   assert.match(h.ui.round, /Round 1 complete.*A failed.*B draft pending/);
   assert.deepEqual(h.posts, []);
+});
+
+test('completed round and normal replies use plain text with muted token counts', async t => {
+  const h = setup(t, silent);
+  h.ctx.modelRegistry.complete = async () => ({ stopReason: 'toolUse', content: [call('publish', { text: 'answer' })],
+    usage: { input: 500, cacheRead: 0, cacheWrite: 0, output: 319, reasoning: 43 } });
+  await h.command('connect local/one local/two');
+  await h.exchange('question');
+  assert.ok(h.ui.round.startsWith('Round 1 complete · '));
+  assert.doesNotMatch(h.ui.round, /<success>/);
+  for (const actor of ['A', 'B']) assert.ok(h.ui.round.includes(`${actor} replied<muted> [319/4000 out] · Thinking: 43 · Reply/tools: 276</muted>`), h.ui.round);
 });
 
 test('round widget tracks the live queue, silence and disconnect', async t => {
@@ -2893,6 +3308,125 @@ test('old tools cannot supply text to another turn, even if the tool ID is reuse
   assert.deepEqual(turn.messages(), []);
 });
 
+test('Main can address one disabled recipient for one extra round only', async t => {
+  const h = consecutive(t, 12, r => r.actor === 'A' ? 'post' : silent());
+  await h.command('connect local/one local/two');
+  await h.command('auto-reply B off');
+  await h.submit('initial');
+  for (const text of ['@B check', 'no address', '@B blocked']) {
+    if (text.endsWith('blocked')) await h.command('delivery deny P B');
+    const before = h.requests.length;
+    h.posts.at(-1).start();
+    h.fire('message_end', { message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] } });
+    await h.fire('agent_settled'); await settle();
+    assert.deepEqual(h.requests.slice(before).map(r => r.actor).sort(), text === '@B check' ? ['A', 'B'] : ['A']);
+  }
+});
+
+for (const visibility of ['hidden', 'context only', 'start Main']) test(`direct peer visibility: ${visibility}`, async t => {
+  const h = setup(t, r => r.actor === 'A' ? [call('publish', { text: 'peer-849', recipient: 'B' })] : silent(), { stock: true });
+  sessionDefaults(h.dir, 'test').save({ trigger: 'on', followUps: 6, peerVisibility: visibility });
+  await h.command('connect local/one local/two');
+  await h.command('auto-reply B off');
+  await h.submit('initial'); await settle();
+  const peer = h.requests.filter(r => r.messages[0].text === 'peer-849');
+  assert.deepEqual(peer.map(r => r.actor), ['B']);
+  assert.deepEqual(peer[0].messages, [{ author: 'A', text: 'peer-849' }]);
+  assert.equal(h.posts.length, visibility === 'hidden' ? 0 : 1);
+  if (visibility === 'hidden') {
+    assert.doesNotMatch(JSON.stringify(h.entries), /peer-849/);
+    await h.fire('session_shutdown'); await h.fire('session_start');
+    assert.deepEqual(h.posts, []);
+  } else {
+    const post = h.posts[0];
+    assert.equal(post.options.triggerTurn, visibility === 'start Main');
+    const message = { ...post.message, role: 'custom' };
+    const projected = h.fire('context', { messages: [message] });
+    assert.deepEqual(projected.messages[0].content, [{ type: 'text', text: 'peer-849' }]);
+    assert.doesNotMatch(JSON.stringify(projected.messages), /nickname|actor|participant/);
+  }
+});
+
+for (const mode of ['hidden', 'off', 'deny', 'pause']) test(`peer approval rechecks recipient controls: ${mode}`, async t => {
+  const h = setup(t, r => r.actor === 'A' ? '@B peer-587' : silent());
+  sessionDefaults(h.dir, 'test').save({ trigger: 'on', followUps: 5, peerVisibility: 'start Main' });
+  // C keeps the shared round open. A needs approval and B has auto-reply off.
+  await h.command('connect local/one local/two local/one');
+  await h.command('publication A approve');
+  await h.command('auto-reply B off');
+  if (mode === 'hidden') await h.menu('B (', 'Settings', 'Conversation', 'Peer messages in Main', 'Hidden');
+  if (mode === 'off') await h.menu('B (', 'Settings', 'Conversation', 'Explicit peer addressing', 'Off');
+  await h.submit('initial');
+  if (mode === 'deny') await h.command('delivery deny A B');
+  if (mode === 'pause') await h.command('pause B');
+  delete h.ui.custom;
+  h.ui.select = async () => 'Publish';
+  await h.command('review A'); await settle();
+  assert.equal(h.requests.filter(r => r.messages[0].text === '@B peer-587').length, mode === 'hidden' ? 1 : 0);
+  assert.equal(h.posts.length, mode === 'off' ? 1 : 0);
+});
+
+for (const audience of ['Main only', 'peers only', 'Main and peers']) test(`unspecified recipients: ${audience}`, async t => {
+  const h = setup(t, r => r.actor === 'A' && r.messages[0].text === 'initial' ? 'message-581' : silent());
+  sessionDefaults(h.dir, 'test').save({ trigger: 'on', followUps: 6, audience });
+  await h.command('connect local/one local/two');
+  await h.submit('initial'); await settle();
+  assert.equal(h.posts.length, audience === 'peers only' ? 0 : 1);
+  if (h.posts.length) {
+    h.posts[0].start();
+    h.fire('message_end', { message: { role: 'assistant', stopReason: 'stop', content: [] } });
+    await h.fire('agent_settled'); await settle();
+  }
+  assert.equal(h.requests.filter(r => r.actor === 'B' && r.messages[0].text === 'message-581').length, audience === 'Main only' ? 0 : 1);
+});
+
+test('structured recipient takes priority over a textual address and a sender override', async t => {
+  const h = setup(t, r => r.actor === 'A' ? [call('publish', { text: '@B sample', recipient: 'P' })] : silent());
+  sessionDefaults(h.dir, 'test').save({ trigger: 'on', followUps: 5 });
+  await h.command('connect local/one local/two');
+  await h.menu('A (', 'Settings', 'Conversation', 'Default recipients', 'Peers only');
+  await h.submit('initial');
+  assert.equal(h.posts[0].message.content, '@B sample');
+  h.posts[0].start();
+  await h.fire('agent_settled'); await settle();
+  assert.equal(h.requests.length, 2);
+});
+
+for (const execution of ['sequential', 'parallel']) test(`a busy peer does not delay another participant (${execution})`, async t => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve(silent()));
+  const h = setup(t, r => {
+    const first = r.messages[0];
+    if (r.actor === 'A' && first.text === 'initial') return '@B peer-only';
+    if (first.author === 'A') return release.promise;
+    return silent();
+  });
+  sessionDefaults(h.dir, 'test').save({ trigger: 'on', followUps: 10, execution });
+  await h.command('connect local/one local/two');
+  await h.submit('initial'); await settle();
+  assert.equal(h.requests.at(-1).messages[0].text, '@B peer-only');
+  await h.submit('later');
+  const later = () => h.requests.filter(r => r.messages[0].text === 'later').map(r => r.actor);
+  assert.deepEqual(later(), ['A']);
+  release.resolve(silent()); await settle();
+  assert.deepEqual(later(), ['A', 'B']);
+  assert.deepEqual(h.posts, []);
+});
+
+for (const peerBlocking of ['on', 'off']) test(`peer wait is recipient controlled: ${peerBlocking}`, async t => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve(silent()));
+  const h = setup(t, r => r.actor === 'A' ? '@B please check' : r.messages[0].author === 'A' ? release.promise : silent());
+  sessionDefaults(h.dir, 'test').save({ trigger: 'on', followUps: 5, peerBlocking });
+  await h.command('connect local/one local/two');
+  await h.submit('initial'); await settle();
+  const observed = [];
+  h.events.emit('narada:activity-query', (_, ops) => observed.push(...ops));
+  assert.deepEqual(observed.map(o => o.kind), [peerBlocking === 'on' ? 'automatic exchange' : 'peer exchange']);
+  release.resolve(silent()); await settle();
+  assert.deepEqual(h.posts, []);
+});
+
 test('a direct address runs Luna without Main or a peer turn', async t => {
   const prompts = [];
   const { command, exchange, requests, posts } = setup(t, (request, _, prompt) => {
@@ -3676,11 +4210,12 @@ test('failed public requests report only a safe category and do not replace the 
   await h.command('connect local/one');
   await h.exchange('first');
   await h.exchange('second');
-  assert.equal(calls, 2);
+  await settle();
+  assert.equal(calls, 3, 'the provider error gets one background retry');
   assert.match(h.notices.join(' '), /connection error. No message published/);
   assert.match(JSON.stringify(h.entries), /connection error/);
   await h.exchange('third');
-  assert.equal(calls, 3);
+  assert.equal(calls, 4);
   const last = h.entries.filter(e => e.kind === 'participant').at(-1);
   assert.equal(JSON.parse(last.note).cacheCheck.identical, true);
   assert.doesNotMatch(JSON.stringify([h.notices, h.entries]), /secret-928/);

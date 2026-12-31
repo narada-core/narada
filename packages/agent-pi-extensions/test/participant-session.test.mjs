@@ -21,7 +21,7 @@ async function fixture(t, respond, { contextWindow = 128000, tokens = () => 100,
     for await (const chunk of req) body += chunk;
     const data = JSON.parse(body);
     requests.push(data);
-    const answer = respond(data, requests.length);
+    const answer = await respond(data, requests.length);
     if (!answer) return; // Intentionally stalled request for abort tests.
     if (answer instanceof Error) { res.writeHead(400); res.end(JSON.stringify({ error: { message: answer.message } })); return; }
     const tool = typeof answer !== 'string';
@@ -217,6 +217,139 @@ test('native threshold changes on an existing session and triggers at the select
   assert.equal(requests.length, 2);
   await send(75);
   assert.equal(requests.length, 4);
+});
+
+test('three simultaneous public summaries: two provider failures and one success', { timeout: 15000 }, async t => {
+  const actors = ['A', 'B', 'C'];
+  const allStarted = Promise.withResolvers(), release = Promise.withResolvers();
+  const summaries = [], completed = [], accepted = [], recorded = [];
+  const { runtime, model, requests } = await fixture(t, async (body, n) => {
+    if (n <= 9) return `answer-${n}`;
+    const actor = /history-([ABC])/.exec(JSON.stringify(body.messages))?.[1];
+    summaries.push(actor);
+    if (summaries.length === 3) allStarted.resolve();
+    await release.promise;
+    return actor === 'C' ? 'summary-C' : new Error('simulated summary failure');
+  }, { contextWindow: 60000, tokens: n => n >= 7 && n <= 9 ? 59900 : 100 });
+  const driver = participantSessions(tmpdir(), async () => runtime);
+  t.after(() => { release.resolve(); driver.close(); });
+  const send = actor => driver.run({ actor, model, channel: 'public', routing: true,
+    content: `history-${actor} ` + 'a '.repeat(20000), systemPrompt: 'test', options: {}, tools: [],
+    check() {}, allowed: () => false, accept() { accepted.push(actor); return true; },
+    meter: { options: {}, record() { recorded.push(actor); }, compaction() { completed.push(actor); } } });
+  for (let i = 0; i < 2; i++) await Promise.all(actors.map(send));
+  accepted.length = recorded.length = 0;
+  const pending = Promise.allSettled(actors.map(send));
+  await Promise.race([allStarted.promise, pending.then(() => assert.fail('expected three concurrent summaries'))]);
+  assert.deepEqual(summaries.sort(), actors);
+  assert.deepEqual(recorded.sort(), actors);
+  t.diagnostic(`Accepted before summary release: ${accepted.length}`);
+  release.resolve();
+  const outcomes = await pending;
+  assert.deepEqual(outcomes.map(r => r.status), ['fulfilled', 'fulfilled', 'fulfilled']);
+  assert.deepEqual(completed, ['C']);
+  assert.deepEqual(accepted.sort(), actors);
+  assert.equal(requests.length, 12);
+});
+
+for (const overflow of [true, false]) test(`held public summary: ${overflow ? 'restart after overflow' : 'final response before threshold summary'}`, { timeout: 15000 }, async t => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const events = [];
+  const { runtime, model, requests } = await fixture(t, (_, n) => {
+    if (overflow && n === 3) return new Error("This model's maximum context length is 60000 tokens. However, your messages resulted in 65000 tokens.");
+    if (n === 4) {
+      events.push('summary');
+      started.resolve();
+      return release.promise;
+    }
+    return `answer-${n}`;
+  }, { contextWindow: 60000, tokens: n => !overflow && n === 3 ? 59900 : 100 });
+  const open = () => participantSessions(tmpdir(), async () => runtime);
+  const driver = open();
+  t.after(() => { release.resolve('cleanup'); driver.close(); });
+  const phases = [], advances = [];
+  const send = (owner, content) => owner.run({ actor: 'A', model, channel: 'public', routing: true,
+    deferCompaction: overflow ? undefined : () => { events.push('deferred'); },
+    startActivity(phase) { phases.push(phase); return () => advances.push(phase); },
+    content, systemPrompt: 'test', options: {}, tools: [], check() {}, allowed: () => false,
+    meter: { options: {}, record(_, reply) { events.push(reply.stopReason); } },
+    accept() { events.push('accepted'); return true; } });
+  for (let i = 0; i < 2; i++) await send(driver, `prior-${i} ` + 'a '.repeat(20000));
+  events.length = phases.length = advances.length = 0;
+  const pending = send(driver, 'owned-step ' + 'b '.repeat(20000));
+  if (!overflow) {
+    const reply = await Promise.race([pending, started.promise.then(() => assert.fail('summary before routing'))]);
+    assert.equal(reply.content[0].text, 'answer-3');
+    assert.deepEqual(events, ['stop', 'accepted', 'deferred']);
+    assert.deepEqual(phases, ['response']);
+    assert.ok(advances.filter(p => p === 'response').length >= 2, 'output delta and final message');
+    const summary = driver.compact('A', 'public', {}, new AbortController().signal, 35, undefined, () => advances.push('compaction'));
+    await started.promise;
+    release.resolve('threshold-summary');
+    assert.equal(await summary, 'compacted');
+    assert.ok(advances.includes('compaction'), 'summary output refreshes the compaction timer');
+    assert.equal(events.filter(e => e === 'accepted').length, 1);
+    assert.equal(requests.length, 4);
+    return;
+  }
+  await Promise.race([started.promise, pending.then(() => assert.fail('no summary'))]);
+  assert.deepEqual(phases, ['response', 'compaction']);
+  assert.equal(events.includes('accepted'), false);
+  driver.close();
+  release.resolve('obsolete-summary');
+  await assert.rejects(pending);
+  assert.equal(requests.length, 4, 'closed session must not retry');
+  const fresh = open();
+  t.after(() => fresh.close());
+  await send(fresh, 'owned-step');
+  assert.equal(requests.length, 5);
+  const history = JSON.stringify(requests[4].messages);
+  assert.doesNotMatch(history, /prior-|obsolete-summary/);
+  assert.equal(history.split('owned-step').length, 2);
+});
+
+test('an interrupted detached summary releases the session for one new attempt', { timeout: 10000 }, async t => {
+  const held = Promise.withResolvers();
+  const { runtime, model, requests } = await fixture(t, (_, n) => {
+    if (n === 4) { held.resolve(); return; }
+    return n === 5 ? 'replacement summary' : `answer-${n}`;
+  }, { contextWindow: 60000, tokens: n => n === 3 ? 59900 : 100 });
+  const driver = participantSessions(tmpdir(), async () => runtime);
+  t.after(() => driver.close());
+  const send = content => driver.run({ actor: 'A', model, channel: 'public', routing: true, deferCompaction() {},
+    content, systemPrompt: 'test', options: {}, tools: [], check() {}, allowed: () => false,
+    meter: { options: {}, record() {} }, accept: () => true });
+  for (let i = 0; i < 3; i++) await send(`input-${i} ` + 'a '.repeat(20000));
+  const controller = new AbortController();
+  const summary = driver.compact('A', 'public', {}, controller.signal, 35, undefined, () => {});
+  await held.promise;
+  controller.abort();
+  assert.notEqual(await summary, 'compacted');
+  assert.equal(await driver.compact('A', 'public', {}, AbortSignal.timeout(5000), 35), 'compacted');
+  await send('after recovery');
+  assert.equal(requests.length, 6);
+  assert.match(JSON.stringify(requests[5].messages), /replacement summary/);
+});
+
+test('router owns overflow: Pi must not summarize or retry the interrupted input', async t => {
+  const { runtime, model, requests } = await fixture(t, (_, n) => n === 3
+    ? new Error("This model's maximum context length is 60000 tokens. However, your messages resulted in 65000 tokens.")
+    : `answer-${n}`, { contextWindow: 60000 });
+  const driver = participantSessions(tmpdir(), async () => runtime);
+  t.after(() => driver.close());
+  const deferred = [];
+  const send = content => driver.run({ actor: 'A', model, channel: 'public', routing: true,
+    deferCompaction: reason => deferred.push(reason), content, systemPrompt: 'test', options: {}, tools: [],
+    check() {}, allowed: () => false, meter: { options: {}, record() {} }, accept: () => true });
+  for (let i = 0; i < 2; i++) await send(`prior-${i} ` + 'a '.repeat(30000));
+  assert.equal((await send('interrupted')).stopReason, 'error');
+  assert.deepEqual(deferred, ['overflow']);
+  assert.equal(requests.length, 3);
+  assert.equal(await driver.compact('A', 'public', {}, new AbortController().signal, 35), 'compacted');
+  assert.doesNotMatch(JSON.stringify(requests[3].messages), /interrupted/);
+  await send('interrupted and new');
+  assert.equal(requests.length, 5);
+  assert.equal(JSON.stringify(requests[4].messages).split('interrupted').length, 2);
 });
 
 test('only a successful overflow compaction can retry a failed provider attempt', async t => {

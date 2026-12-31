@@ -3,16 +3,21 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { Type } from 'typebox';
 import { join, resolve } from 'node:path';
 import { CustomEditor, getMarkdownTheme, getAgentDir, type convertToLlm, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import type { RepeatDispatch } from './repeat-turns.js';
+import type { StepOutcome } from './repeat-cycle.js';
+import type { RepeatDispatch, RouteQuery } from './repeat-turns.js';
 import { executionEvidence, observeTools, renderedExchange, type MainText } from './participant-rendered.js';
 import { publicMemory, type PublicFact } from './participant-memory.js';
 import { publicationPolicy, type Draft, type PublicationMode } from '../communication/publication.js';
 import { createScheduler, type Model } from '../communication/scheduler.js';
+import { diagnostics, type Diagnostics, type PromptRef } from './participant-diagnostics.js';
+import { participantActivity } from './participant-activity.js';
+import { activities, blocksPrompt, type Kind } from './readiness-client.js';
 import { submissionQueue, type Receipt } from '../communication/submissions.js';
 import { confirmOption, pickOption, pickModel, pickParticipant, pickPermission, privateQuestion, privateReply, slots, viewText, type Entry, type OptionCursor, type Restriction } from './participant-picker.js';
 import { openWorkspace } from '../communication/sqlite.js';
 import { include, newRow, participantUsage, publicFailure, registerUsage, usageReport, type Row } from './participant-usage.js';
 import { participantProgress } from './participant-progress.js';
+import { compactWithClock, type CompactionFailure } from './participant-compaction.js';
 import { participantSessions } from './participant-sessions.js';
 import { participantFiles, publicReadNotice, type Choice, type Block } from './participant-files.js';
 import { stripVTControlCharacters } from 'node:util';
@@ -22,8 +27,8 @@ import { settingPaths, autoReplyWarning, editField, editInstructions, editInstru
 
 const publicationType = 'narada:participant-publication-v1';
 const actions = [
-  { name: 'publish', description: 'Propose a message for Main. Include only text for the audience. For no message, call silent instead.',
-    parameters: Type.Object({ text: Type.String({ minLength: 1 }) }, { additionalProperties: false }) },
+  { name: 'publish', description: 'Propose a public message. Optionally set recipient to P for Main or a side ID A through J. Otherwise use the configured audience or a direct address. For no message, call silent instead.',
+    parameters: Type.Object({ text: Type.String({ minLength: 1 }), recipient: Type.Optional(Type.String({ pattern: '^[A-JP]$' })) }, { additionalProperties: false }) },
   { name: 'silent', description: 'End this turn without a post. Pass {}. Do not explain why or write a silence marker.',
     parameters: Type.Object({}, { additionalProperties: false }) },
 ];
@@ -58,10 +63,12 @@ function proposedAction(content: Block[]) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return;
   const keys = Object.keys(args);
   if (call.name === 'silent' && keys.length === 0) return { kind: 'silent' } as const;
-  if (call.name !== 'publish' || keys.length !== 1 || keys[0] !== 'text' || !('text' in args) || typeof args.text !== 'string') return;
+  if (call.name !== 'publish' || keys.some(k => k !== 'text' && k !== 'recipient') || !Object.hasOwn(args, 'text') || typeof args.text !== 'string') return;
+  const recipient = args.recipient;
+  if (Object.hasOwn(args, 'recipient') && (typeof recipient !== 'string' || !/^[A-JP]$/.test(recipient))) return;
   const text = args.text;
   if (!validPost(text)) return;
-  return text.trim() ? { kind: 'publish', text } as const : undefined;
+  return text.trim() ? { kind: 'publish', text, recipient: typeof recipient === 'string' ? recipient : undefined } as const : undefined;
 }
 
 // A length stop can leave an incomplete action. Save only audience text,
@@ -162,9 +169,10 @@ async function pickCommand(ctx: ExtensionContext, title: string, menu: Menu, nam
 const postType = 'narada:participant-post-v2';
 type Byline = { actor: string; nickname?: string };
 type BindDisplay = ((receipt: object) => void) | Byline;
-type Submit = (text: string, current: () => boolean, author?: string, signal?: AbortSignal, bindDisplay?: BindDisplay) => void;
-type Origin = { author?: string; unverified: boolean };
-const deliveryNotice = 'Each public post goes to Main as user input. Verified posts use the delivery rules for their author. Participants with peer restrictions do not receive unverified extension input directly. Main can still quote it. It can start a paid turn or steer an active turn and can lead to tool use. This also applies to repeat runs. Use approval or deny publication to prevent automatic submission.';
+type Submit = (text: string, current: () => boolean, author?: string, signal?: AbortSignal, bindDisplay?: BindDisplay, mainOnly?: boolean) => void;
+type Origin = { ref?: PromptRef; author?: string; unverified: boolean; mainOnly?: boolean };
+type Proposal = Draft & { ref?: PromptRef; partial: boolean; recipient?: string; quiet?: boolean };
+const deliveryNotice = 'Public broadcasts go to Main as user input by default. Directed peer messages are hidden from Main by default. Verified posts use the delivery rules for their author. Participants with peer restrictions do not receive unverified extension input directly. Main can still quote it. It can start a paid turn or steer an active turn and can lead to tool use. This also applies to repeat runs. Use approval or deny publication to prevent automatic submission.';
 type Member = { actor: string; individuallyPaused?: boolean; identity: string; fileAccess: boolean; model: Choice; nickname?: string; mode: PublicationMode; overrides: Overrides };
 
 function participantIds(retained: Member[], count: number) {
@@ -180,7 +188,7 @@ type Continuity = Map<string, {
   rules: { author: string; action: 'allow' | 'deny' }[];
 }>;
 
-function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choices: Choice[], createSessions: typeof participantSessions, dir: string, defaults: Defaults, activity: () => () => void, changed: () => void, retained: Member[] = [], continuity?: Continuity, expectedLog?: string, retainPublic = true) {
+function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choices: Choice[], createSessions: typeof participantSessions, dir: string, defaults: Defaults, journal: Diagnostics, activity: ReturnType<typeof activities>, changed: () => void, retained: Member[] = [], continuity?: Continuity, expectedLog?: string, retainPublic = true) {
   const session = ctx.sessionManager.getSessionId();
   const actors = participantIds(retained, choices.length);
   // Keep existing workspaces for A,B,... but never replay them under different IDs.
@@ -219,20 +227,20 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
     operator.invite('invite-tools', main, 'T');
     const overrides = new Map(actors.map((actor, i) => [actor, retained[i]?.overrides ?? {}]));
     const settings = (actor?: string) => effective(defaults.values, actor ? overrides.get(actor) : undefined);
-    const policy = publicationPolicy<Draft & { partial: boolean }>(actors, actor => settings(actor).drafts);
+    const policy = publicationPolicy<Proposal>(actors, actor => settings(actor).drafts);
     // Pace calls, not publications. A cycle has N side rounds and at least
     // one Main-only turn. Each extra potential speaker costs another turn,
     // so a cycle cannot generate enough automatic inputs to sustain itself.
     let rounds = 0, capacity = 0, rest = 0;
     let cycle = 0;
-    type Budget = { cycle?: number; repeat: boolean; admit(): void };
+    type Budget = { cycle?: number; admit(): void };
     function nextRound() {
       // A permission change cannot cancel charges for earlier calls.
       if (rest > 0) { rest--; return false; }
       return true;
     }
-    function roundLimit(repeating: boolean) {
-      return !repeating && actors.some(a => !stopped(a) && policy.mode(a) === 'allow' && settings(a).trigger === 'on') ? settings().followUps : 1;
+    function roundLimit() {
+      return actors.some(a => !stopped(a) && policy.mode(a) === 'allow' && settings(a).trigger === 'on') ? settings().followUps : 1;
     }
     // Do not charge turns that delivery or context rules suppress. The
     // provider has not returned yet: silence and publication cost the same.
@@ -246,7 +254,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
       }
       budget.cycle = cycle;
       budget.admit();
-      if (++rounds >= roundLimit(budget.repeat)) {
+      if (++rounds >= roundLimit()) {
         cycle++;
         rest += capacity + 1;
         rounds = capacity = 0;
@@ -257,7 +265,12 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
     let roundStart = 0;
     const individual = new Set(retained.filter(m => m.individuallyPaused).map(m => m.actor));
     const resumed = new Map<string, number>();
-    const stopped = (actor: string) => individual.has(actor);
+    type Pending = { ids: Map<string, string>; evidence: Map<string, string>; anchors: Map<string, string | null>; unverified: Set<string>;
+      ref?: PromptRef; failure?: string; interrupted?: Set<string>; repeatedOverflow?: boolean; retrying?: boolean; correction?: boolean };
+    const newPending = (): Pending => ({ ids: new Map(), anchors: new Map(), evidence: new Map(), unverified: new Set() });
+    const summaries = new Map<string, Pending>();
+    const peerBacklog = new Map<string, Pending>();
+    const stopped = (actor: string) => individual.has(actor) || !!summaries.get(actor)?.failure;
     const eligible = (actor: string, start = roundStart) => !stopped(actor) && start >= (resumed.get(actor) ?? 0);
     const interruptions = new Map(actors.map(actor => [actor, new AbortController()]));
     const current = () => !closed && session === ctx.sessionManager.getSessionId();
@@ -281,19 +294,20 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
     const usage = participantUsage(pi, current, () => notify('Could not record participant usage. Totals can be incomplete.'));
     const identities = choices.map((model, i) => ({ actor: actors[i], id: retained[i]?.identity ?? randomUUID(), capacity: model.contextWindow || 0 }));
     type Scope = {
-      budget: Budget; started: number; evidence: Map<string, string>; unverifiedPublication?: string;
+      budget: Budget; started: number; evidence: Map<string, string>; unverifiedPublication?: string; combined?: Pending;
       publicInput?: { id: string; anchor: string | null }; publicTurn: ReturnType<typeof usage.publicTurn>;
-      progress: ReturnType<typeof progress.begin>;
+      progress?: ReturnType<typeof progress.begin>; peer?: boolean; ref?: PromptRef; peerKind?: Kind;
     };
     const scopes = new Map<string, Scope>();
     const sharesEvidence = (actor: string) => settings(actor).evidence !== 'off';
-    // Sequential, direct and repeat work still wait for all earlier turns.
+    // Sequential and direct work wait for earlier foreground turns.
     // Parallel rounds wait only for admission to the shared safety budget.
     let serialLive = new Set<string>();
+    let serialEligible: (actor: string) => boolean = eligible;
     let tail = Promise.resolve(), admission = tail;
     function enqueue(run: (live: Set<string>, scope: Scope) => Promise<void>, origin: Origin, exchange?: { prompt: string; replies: MainText[]; mainUsage: Row; repeat: boolean; limited: (result: string, anchor: string | null) => void }, started = epoch) {
       const anchor = exchange && retainPublic && !origin.unverified ? leaf() : null;
-      const overlap = !!exchange && !exchange.repeat && settings().execution === 'parallel';
+      const overlap = !!exchange && settings().execution === 'parallel';
       let admit!: () => void;
       const gate = new Promise<void>(resolve => { admit = resolve; });
       const task = (overlap ? admission : tail).then(async () => {
@@ -304,7 +318,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
           if (!current()) return;
           // Another exchange may have reached its limit after this input
           // passed preflight. Charge a reserved turn only once, before delivery.
-          if (!exchange.repeat && rest > 0) {
+          if (rest > 0) {
             rest--;
             exchange.limited('', anchor);
             return;
@@ -338,19 +352,26 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         }
         if (!current()) return;
         const repeating = !!exchange?.repeat;
-        if (repeating) rounds = capacity = rest = 0;
         // Read the budget here, not at preflight: earlier queued calls may have settled.
-        const continuation = !repeating && rounds > 0 && (!!origin.author || origin.unverified);
-        const round = progress.begin(continuation, Math.max(0, roundLimit(repeating) - rounds - 1), repeating);
+        const continuation = !!exchange && rounds > 0 && (!!origin.author || origin.unverified);
+        const addressed = new Set(continuation ? exchange.replies.flatMap(({ author, text }) => {
+          if (author !== 'P') return [];
+          const { targets } = recognize(text);
+          return targets.length === 1 ? targets : [];
+        }) : []);
+        const allowed = (actor: string) => current() && eligible(actor, started) && (!continuation ||
+          settings(actor).trigger === 'on' || (addressed.has(actor) && !blockedSource(actor, 'P')));
+        const round = progress.begin(continuation, Math.max(0, roundLimit() - rounds - 1), repeating);
         const publicTurn = usage.publicTurn(exchange?.mainUsage);
-        const scope: Scope = { budget: { repeat: repeating, admit }, started, evidence, publicInput, unverifiedPublication, publicTurn, progress: round };
+        const scope: Scope = { ref: origin.ref, budget: { admit }, started, evidence, publicInput, unverifiedPublication, publicTurn, progress: round };
         for (const id of live) scopes.set(id, scope);
         let completed = false;
         try {
           if (overlap) {
-            if (!actors.some(a => eligible(a, started) && policy.mode(a) === 'allow')) admit();
-            await scheduler.parallelRound(live, actor => current() && eligible(actor, started), round.progress);
+            if (!actors.some(a => allowed(a) && policy.mode(a) === 'allow')) admit();
+            await scheduler.parallelRound(live, allowed, round.progress);
           } else {
+            serialEligible = allowed;
             serialLive = live;
             roundStart = started;
             await run(live, scope);
@@ -364,7 +385,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
           round.finish(completed ? 'complete' : 'failed');
         }
       });
-      const settled = task.catch(() => {}).finally(activity());
+      const settled = task.catch(() => {}).finally(activity('automatic exchange'));
       tail = Promise.all([tail, settled]).then(() => {});
       admission = overlap ? Promise.race([gate, settled]) : tail;
       return task;
@@ -388,19 +409,30 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
       writeFileSync(namesPath, JSON.stringify(Object.fromEntries(names)), { mode: 0o600 });
     }
     const compactions = new AbortController();
+    async function measuredCompact(actor: string, retry: number, ref: PromptRef | undefined, ...args: Parameters<typeof compactWithClock>) {
+      const [parent, seconds, run] = args;
+      const op = liveStatus.start(actor, 'compaction', 'participant compaction', seconds * 1000, retry, ref);
+      let category: CompactionFailure = 'unknown';
+      const result = await compactWithClock(parent, seconds, (signal, advance, report) => run(signal, () => {
+        advance(); if (!signal.aborted) op.reset();
+      }, report), value => { category = value; });
+      op.end(result === 'compaction timed out' ? 'timeout' : result === 'cancelled' ? 'cancelled' :
+        ['compacted', 'no history', 'too short', 'already compacted', 'below minimum'].includes(result) ? 'complete' : 'failed', result === 'busy' ? 'busy' : category);
+      return result;
+    }
     async function compactParticipant(actor: string, linked = false, idle?: { minimum: number; ready(): boolean }) {
       if (!current() || (linked && settings(actor).compactWithMain !== 'on')) return;
       if (stopped(actor)) return linked ? undefined : 'No compaction. Participant requests are paused.';
       const source = identities[actors.indexOf(actor)];
       const turn = usage.publicTurn();
       const signal = AbortSignal.any([compactions.signal, interruptions.get(actor)!.signal]);
-      const deadline = (seconds: number) => AbortSignal.any([signal, AbortSignal.timeout(seconds * 1000)]);
+      const finished = activity('participant compaction', actor);
       const config = settings(actor);
       try {
-        const publicStatus = await sessions.compact(actor, 'public',
-          turn.call(source, { reason: 'session', rows: 0 }, false), deadline(config.timeout), config.compactThreshold, idle?.minimum);
+        const publicStatus = await measuredCompact(actor, 0, undefined, signal, config.compactionTimeout, (attempt, advance, report) => sessions.compact(actor, 'public',
+          turn.call(source, { reason: 'session', rows: 0 }, false), attempt, config.compactThreshold, idle?.minimum, advance, report));
         if ((idle && !idle.ready()) || !current() || signal.aborted || (linked && settings(actor).compactWithMain !== 'on')) return;
-        const privateStatus = await sessions.compact(actor, 'private', usage.privateCall(source), deadline(config.privateTimeout), config.compactThreshold, idle?.minimum);
+        const privateStatus = await measuredCompact(actor, 0, undefined, signal, config.compactionTimeout, (attempt, advance, report) => sessions.compact(actor, 'private', usage.privateCall(source), attempt, config.compactThreshold, idle?.minimum, advance, report));
         if (!current() || signal.aborted) return;
         if (linked) return notify(`${display(actor)} · Public: ${publicStatus} · Private: ${privateStatus}`);
         const statuses = [publicStatus, privateStatus];
@@ -409,7 +441,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
           ...(statuses.includes('too short') ? ['Pi keeps recent messages. There are no older messages to summarize yet.',
             'Wait for more messages before you try again.'] : []),
         ].join('\n');
-      } finally { turn.finish(); }
+      } finally { turn.finish(); finished(); }
     }
     function nameError(actor: string, value: string) {
       if (!validName(value) || [...value].length > settings().nameLength) return `Start with a letter. Use up to ${settings().nameLength} letters, digits, underscores or hyphens. Do not use role IDs or role names.`;
@@ -418,9 +450,13 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
     }
     const display = (actor: string) => names.has(actor) ? `${names.get(actor)} [${actor}]` : actor;
     const name = (actor: string) => `${display(actor)} (${label(choices[actors.indexOf(actor)])})`;
-    const progress = participantProgress(ctx, () => current() && !actors.every(stopped), display);
+    const progress = participantProgress(ctx, () => current() && !actors.every(stopped), display, () => settings().statusVisibility === 'connected');
+    const liveStatus = participantActivity(ctx, journal, actors, display, actor => ({
+      pending: (summaries.get(actor)?.ids.size ?? 0) + (peerBacklog.get(actor)?.ids.size ?? 0),
+      percent: sessions.publicContextPercent?.(actor), paused: stopped(actor),
+    }), () => settings().statusVisibility === 'connected');
     const reports = new Set<string>();
-    function publish(draft: Draft & { partial: boolean }) {
+    function publish(draft: Proposal) {
       if (!current()) return;
       const { actor } = draft;
       // Pi's interactive editor trims the outer whitespace before submission.
@@ -435,31 +471,202 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         text = `Output limit reached. Optional report: ${path}`;
         reports.add(text);
       }
+      const route = draft.recipient ? { targets: draft.recipient === 'P' ? [] : [draft.recipient], quiet: draft.quiet } : recognize(text);
+      const audience = draft.recipient === 'P' ? 'Main only' : settings(actor).audience;
+      if (route.targets.length > 1 || (route.quiet && !route.targets.length)) return notify('Peer recipient is unclear. No message sent.');
+      const directed = route.targets.length === 1;
+      const peersOnly = directed || audience === 'peers only';
+      let mainPermitted = () => true;
+      if (peersOnly) {
+        const recipients = (directed ? route.targets : actors).filter(id => id !== actor && actors.includes(id) &&
+          !stopped(id) && !blockedSource(id, actor));
+        if (!recipients.length) return notify(`${display(actor)}: no permitted peer recipient.`);
+        sendPeers(actor, text, recipients, directed, draft.ref);
+        // An operator notification is not a message. Pi cannot insert it in a
+        // later model request, a restored transcript or a compaction summary.
+        const modes = [actor, ...recipients].map(id => settings(id).peerVisibility);
+        if (route.quiet || modes.includes('hidden')) return notify(`${display(actor)} → ${recipients.map(display).join(', ')}: ${text}`);
+        mainPermitted = () => settings(actor).peerVisibility === 'start Main' && recipients.every(id =>
+          !stopped(id) && !blockedSource(id, actor) && settings(id).peerVisibility === 'start Main');
+        if (modes.includes('context only')) {
+          pi.sendMessage({ customType: postType, content: text, display: true, details: { actor, nickname: names.get(actor) } }, { triggerTurn: false });
+          return;
+        }
+      }
       // Snapshot the public name before queueing. Only the receipt identifies
       // the actual user message, even when several participants post identical text.
-      const display = { actor, nickname: names.get(actor) };
+      const byline = { actor, nickname: names.get(actor) };
       const manager = ctx.sessionManager as typeof ctx.sessionManager & {
-        bindParticipantDisplay?(receipt: object, data: typeof display): void;
+        bindParticipantDisplay?(receipt: object, data: typeof byline): void;
       };
       const bind = manager.bindParticipantDisplay;
       const inline = !bind && ctx.hasUI && ctx.mode === 'tui' && typeof pi.registerMessageRenderer === 'function';
       if (!bind && !inline) {
-        try { pi.appendEntry(publicationType, display); }
+        try { pi.appendEntry(publicationType, byline); }
         catch { notify(name(actor)); }
       }
       const signal = interruptions.get(actor)!.signal;
-      submit(text, () => current() && !signal.aborted, actor, signal,
-        inline ? display : bind && (receipt => bind.call(manager, receipt, display)));
+      submit(text, () => current() && !signal.aborted && mainPermitted(), actor, signal,
+        inline ? byline : bind && (receipt => bind.call(manager, receipt, byline)), peersOnly || audience === 'Main only');
+    }
+    function sendPeers(author: string, text: string, recipients: string[], directed: boolean, ref?: PromptRef) {
+      const started = epoch;
+      const allowed = (id: string) => current() && eligible(id, started) && !blockedSource(id, author) &&
+        (settings(id).trigger === 'on' || (directed && settings(id).peerAddress === 'on'));
+      if (rest) return;
+      const selected = scheduler.peerSpeakers(recipients.filter(allowed));
+      const budget: Budget = { admit() {} };
+      let previous = new Promise<void>(resolve => setImmediate(resolve));
+      for (const id of selected) {
+        const peerKind = settings(id).peerBlocking === 'on' ? 'automatic exchange' : 'peer exchange';
+        const done = activity(peerKind, id);
+        const token = interruptions.get(id)!.signal;
+        // A peer reply starts a separate round. Never join the foreground pump
+        // or include a peer-only publication in another recipient's snapshot.
+        const task = previous.then(async () => {
+          const valid = () => !token.aborted && allowed(id) && (!rest || budget.cycle !== undefined);
+          if (!valid()) return;
+          const publication = sender(author).send(randomUUID(), main, text, [id]);
+          const publicTurn = usage.publicTurn();
+          const pending = newPending();
+          scopes.set(publication, { peer: true, peerKind, ref, started, budget, publicTurn, evidence: new Map() });
+          try {
+            await scheduler.peer(id, new Set([publication]), valid, () => peerBacklog.set(id, pending));
+          } finally {
+            publicTurn.finish();
+            scopes.delete(publication);
+            if (peerBacklog.get(id) === pending) {
+              peerBacklog.delete(id);
+              if (pending.ids.size && current()) {
+                const next = summaries.get(id);
+                if (next) {
+                  for (const [key, value] of pending.ids) next.ids.set(key, value);
+                  for (const [key, value] of pending.anchors) next.anchors.set(key, value);
+                  for (const [key, value] of pending.evidence) next.evidence.set(key, value);
+                  for (const key of pending.unverified) next.unverified.add(key);
+                } else { summaries.set(id, pending); releaseInputs(id, pending); }
+              }
+            }
+          }
+        }).catch(() => notify(`Could not deliver a peer message to ${display(id)}.`)).finally(done);
+        if (settings().execution === 'sequential') previous = task;
+      }
+    }
+    function collect(actor: string, pending: Pending, messages: readonly { publication: string; author: string }[]) {
+      for (const { publication: id, author } of messages) {
+        const scope = scopes.get(id);
+        if (!scope || pending.ids.has(id) || pending.failure) continue;
+        pending.ref ??= scope.ref;
+        pending.ids.set(id, author);
+        if (scope.unverifiedPublication === id || scope.combined?.unverified.has(id)) pending.unverified.add(id);
+        if (scope.publicInput?.id === id) pending.anchors.set(id, scope.publicInput.anchor);
+        if (scope.combined?.anchors.has(id)) pending.anchors.set(id, scope.combined.anchors.get(id)!);
+        const extra = scope.evidence.get(id);
+        if (extra && sharesEvidence(actor)) pending.evidence.set(id, extra);
+      }
+    }
+    // A publication ID survives deferral and combination. Text is not unique.
+    const directReceipts = new Map<string, (outcome: StepOutcome) => void>();
+    const retryReceipts = new Map<string, (outcome: StepOutcome) => void>();
+    function reportDirect(ids: Iterable<string>, outcome: StepOutcome) {
+      for (const id of ids) (directReceipts.get(id) ?? retryReceipts.get(id))?.(outcome);
+    }
+    function releaseInputs(actor: string, pending: Pending) {
+      if (summaries.get(actor) !== pending || stopped(actor)) return;
+      if (!pending.ids.size) { summaries.delete(actor); return; }
+      // Keep collecting until this actor can enter the scheduler. Only IDs
+      // from the original delivery are candidates for the new delivery check.
+      void enqueue(async (live, scope) => {
+        if (summaries.get(actor) !== pending || !eligible(actor, scope.started)) return;
+        summaries.delete(actor);
+        scope.combined = pending;
+        scope.ref = pending.ref;
+        for (const [id, author] of pending.ids) {
+          if ((pending.unverified.has(id) && restrictedPeer(actor)) || blockedSource(actor, author)) {
+            directReceipts.get(id)?.('prohibited');
+            continue;
+          }
+          live.add(id);
+          scopes.set(id, scope);
+          const extra = pending.evidence.get(id);
+          if (extra) scope.evidence.set(id, extra);
+        }
+        if (live.size) await scheduler.resume(actor, pending.interrupted);
+      }, { unverified: false }).catch(() => notify(`${display(actor)}: Could not deliver pending inputs.`)).finally(() => {
+        for (const id of pending.ids.keys()) if (!summaries.get(actor)?.ids.has(id) && !peerBacklog.get(actor)?.ids.has(id))
+          directReceipts.get(id)?.('failed');
+      });
+    }
+    async function summarize(actor: string, pending: Pending, ref = pending.ref) {
+      const parent = AbortSignal.any([interruptions.get(actor)!.signal, compactions.signal]);
+      const source = identities[actors.indexOf(actor)];
+      for (let n = 0; n < 2; n++) {
+        if (!current() || parent.aborted || summaries.get(actor) !== pending) return;
+        const config = settings(actor), turn = usage.publicTurn();
+        const finished = activity('participant compaction', actor);
+        const result = await measuredCompact(actor, n, ref, parent, config.compactionTimeout, (signal, advance, report) => sessions.compact(actor, 'public',
+          turn.call(source, { reason: 'session', rows: 0 }, n > 0), signal, config.compactThreshold, undefined, advance, report)).finally(() => { turn.finish(); finished(); });
+        if (!current() || parent.aborted || summaries.get(actor) !== pending) return;
+        if (result === 'compacted' || (!pending.interrupted && ['already compacted', 'too short', 'no history'].includes(result))) return releaseInputs(actor, pending);
+        if (n === 0) notify(`${display(actor)}: ${result}. Retrying compaction. ${pending.ids.size} pending.`);
+        else {
+          pending.failure = result;
+          journal.record(actor, 'exchange', n + 1, 'paused', 'Background', ref);
+          reportDirect(pending.ids.keys(), 'unavailable');
+          notify(`${display(actor)} paused: ${result}. ${pending.ids.size} pending. Use /participants resume ${actor}.`);
+        }
+      }
+    }
+    const retryScopes = new Map<string, Scope>();
+    async function retryResponse(actor: string, pending: Pending, original: Pending, scope: Scope) {
+      // Let the expired run close its receipt and release the actor first.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (!current() || summaries.get(actor) !== pending || !eligible(actor, scope.started)) return;
+      const publicTurn = usage.publicTurn();
+      retryScopes.set(actor, { ...scope, publicTurn, combined: original, evidence: original.evidence });
+      try {
+        for (const [id, author] of original.ids) {
+          if (blockedSource(actor, author) || (original.unverified.has(id) && restrictedPeer(actor))) return;
+        }
+        await scheduler.retry(actor, new Set(original.ids.keys()), event => {
+          if (event.state === 'timed out') {
+            reportDirect(original.ids.keys(), 'retry timed out');
+            notify(`${display(actor)}: response retry timed out. Response skipped.`);
+          }
+        });
+      } catch { notify(`${display(actor)}: response retry failed.`); }
+      finally {
+        publicTurn.finish();
+        retryScopes.delete(actor);
+        reportDirect(original.ids.keys(), 'failed');
+        if (current() && pending.retrying && summaries.get(actor) === pending) releaseInputs(actor, pending);
+      }
     }
     const publicRequests = new Map<string, Promise<void>>();
     function nickname(actor: string) {
       const suffix = choices[actors.indexOf(actor)].id.split(/[-_/]/).at(-1);
       return names.get(actor) ?? (suffix && /^[a-z]+$/i.test(suffix) ? suffix : undefined);
     }
+    // Resolve names and slots once, before applying delivery or visibility rules.
+    function recognize(text: string) {
+      const silence = /^\s*(@?[\p{L}\p{N}_-]+)[,:]\s+(?:please\s+)?(?:stay silent|remain silent|do not (?:reply|respond))[.!]?(?:\s+|$)/iu.exec(text);
+      const primary = ctx.model?.id.split(/[-_/]/).at(-1)?.toLowerCase();
+      const first = silence?.[1].replace(/^@/, '').toLowerCase();
+      const quiet = silence && (first === 'main' || first === 'p' || first === primary);
+      const address = quiet ? text.slice(silence[0].length) : text;
+      const match = /^\s*(?:@([\p{L}\p{N}_-]+)[,:]?|([\p{L}\p{N}_-]+)[,:])\s+\S/u.exec(address);
+      const rule = settings().addresses;
+      if (!match || (!match[1] && rule !== 'names and @slots')) return { targets: [], quiet };
+      const key = (match[1] ?? match[2]).toLowerCase();
+      const targets = actors.filter(a => settings(a).direct === 'on' &&
+        ((rule !== '@slots only' && nickname(a)?.toLowerCase() === key) || (match[1] && a.toLowerCase() === key)));
+      return { targets, quiet };
+    }
     const adapters = new Map<string, Model>();
     actors.forEach((actor, i) => adapters.set(actor, async turn => {
       if (!current()) return;
-      const { started, budget, evidence, publicTurn, publicInput, unverifiedPublication, progress } = scopes.get(turn.messages[0].publication)!;
+      const scope = (turn.retry ? retryScopes.get(actor) : scopes.get(turn.messages[0].publication))!;
+      const { started, budget, evidence, publicTurn, publicInput, unverifiedPublication, progress, combined } = scope;
       // A rule can change while another participant is answering.
       if (unverifiedPublication && turn.messages.some(m => m.publication === unverifiedPublication) && restrictedPeer(actor)) {
         notify(`Cannot verify the sender. Message not delivered to ${display(actor)}.`);
@@ -467,7 +674,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
       }
       if (turn.messages.some(({ author }) => actors.includes(author) && blockedSource(actor, author))) return 'denied';
       const automaticAtStart = policy.mode(actor) === 'allow';
-      if (automaticAtStart) chargeAutomaticCall(budget);
+      if (automaticAtStart && !turn.retry) chargeAutomaticCall(budget);
       const alias = nickname(actor);
       const identity = `You are ${name(actor)}.` + (alias ? ` Your nickname is ${alias}.` : '') +
         (names.size ? ` Side names: ${JSON.stringify(Object.fromEntries(names))}. Use these names to identify the intended speaker.` : '');
@@ -488,6 +695,25 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
       const input = publicInput && turn.messages.find(m => m.publication === publicInput?.id);
       const facts = pendingHistory.filter(f => !unverifiedFacts.has(f));
       if (input) facts.push({ author: input.author, text: input.text });
+      const recovered = turn.messages.filter(m => m.publication !== input?.publication && combined?.anchors.has(m.publication));
+      for (const row of recovered) facts.push({ author: row.author, text: row.text });
+      let compactAfterTurn: 'threshold' | 'overflow' | undefined;
+      let correction = !!combined?.correction;
+      const retry = () => {
+        if (turn.retry || !current() || !eligible(actor, started) || summaries.has(actor)) return;
+        const pending = newPending(), original = newPending();
+        collect(actor, original, turn.messages);
+        original.correction = correction;
+        original.interrupted = combined?.interrupted;
+        pending.retrying = true;
+        reportDirect(original.ids.keys(), 'retry pending');
+        summaries.set(actor, pending);
+        notify(`${display(actor)}: retrying the response in the background.`);
+        void retryResponse(actor, pending, original, scope);
+      };
+      turn.signal.addEventListener('abort', () => {
+        if (turn.signal.reason?.message === 'Turn timed out') retry();
+      }, { once: true });
       const content = JSON.stringify({ actor, messages, newOperatorIndexes, newMainIndexes,
         earlierPublicInputs: count ? pendingHistory.map(f => f.text) : undefined,
         earlierPublicAuthors: count ? pendingHistory.map(f => f.author) : undefined,
@@ -498,6 +724,27 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         if (!current() || !eligible(actor, started) || settings(actor).evidence !== 'on demand' || blockedSource(actor, 'T')) throw Error('Tool sharing changed');
         return toolResults;
       } : undefined;
+      const kind = turn.retry ? 'response retry' : scope.peerKind ?? 'public response';
+      const finishResponse = scope.peer && !turn.retry ? () => {} : activity(kind, actor);
+      let op = liveStatus.start(actor, 'response', kind, config.timeout * 1000, Number(turn.retry), scope.ref);
+      let phase = 'response';
+      const observe: typeof turn.startActivity = operation => {
+        const advance = turn.startActivity(operation);
+        if (turn.signal.aborted) return () => {};
+        if (phase !== operation) {
+          op.end('complete'); phase = operation;
+          op = liveStatus.start(actor, operation, kind, (operation === 'response' ? config.timeout : config.compactionTimeout) * 1000, Number(turn.retry), scope.ref);
+        }
+        const currentOp = op;
+        return cause => {
+          const accepted = advance(cause);
+          if (accepted && !turn.signal.aborted) currentOp.reset(cause);
+          return accepted;
+        };
+      };
+      const aborted = () => op.end(/timed out$/.test(turn.signal.reason?.message) ? 'timeout' : 'cancelled');
+      turn.signal.addEventListener('abort', aborted, { once: true });
+      turn.signal.addEventListener('abort', finishResponse, { once: true });
       try {
         const plain = config.format === 'plain text';
         const required = config.requireResponse === 'on';
@@ -511,9 +758,10 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
           const result = plain ? plainAction(content) : proposedAction(content);
           return required && result?.kind === 'silent' ? undefined : result;
         };
-        let action: ReturnType<typeof proposedAction>;
+        let action: ReturnType<typeof proposedAction> | ReturnType<typeof plainAction>;
         let partial = false;
-        for (let attempt = 0; ; attempt++) {
+        for (let attempt = correction ? 1 : 0; ; attempt++) {
+          correction = attempt > 0;
           const feedback = attempt
             ? `\nPi rejected your previous response. Nothing was posted or held for review. Respond only to the current turn. ${plain ? 'Return only plain text.' : required ? 'Use the publish tool.' : 'Use the publish or silent tool.'}` : '';
           // A format retry cannot repeat a file operation or increase the read budget.
@@ -523,36 +771,81 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
               const author = turn.messages[index].author;
               return author === 'O' || actors.includes(author);
             }),
-            publicTurn.call(identities[i], { reason: isolated ? 'temporary' : 'session', rows: messages.length }, attempt > 0,
-              result => { if (!turn.signal.aborted) progress.call(actor, result); }), config, isolated ? 'retry' : 'public',
+            publicTurn.call(identities[i], { reason: isolated ? 'temporary' : 'session', rows: messages.length }, turn.retry || attempt > 0,
+              result => { if (!turn.signal.aborted) progress?.call(actor, result); }), config, isolated ? 'retry' : 'public',
             reply => reply.stopReason === 'length' || !!parse(reply.content),
             attempt === 0 ? sharedResults : undefined,
-            !isolated && retainPublic ? { facts, tooLarge: () => notify(`${display(actor)}: Earlier public inputs exceed the recall limit. Using the summary and recent messages.`) } : undefined, report?.text);
-          publicRequests.set(actor, request.then(() => {}, () => {}));
-          const reply = await request.finally(() => publicRequests.delete(actor));
+            !isolated && retainPublic ? { facts, tooLarge: () => notify(`${display(actor)}: Earlier public inputs exceed the recall limit. Using the summary and recent messages.`) } : undefined, report?.text, observe, reason => { compactAfterTurn = reason ?? 'threshold'; });
+          const waiting = request.then(() => {}, () => {});
+          publicRequests.set(actor, waiting);
+          const reply = await request.finally(() => {
+            if (publicRequests.get(actor) === waiting) publicRequests.delete(actor);
+          });
           turn.signal.throwIfAborted();
           if (!current()) return;
           partial = reply.stopReason === 'length';
           const failure = publicFailure(reply);
-          if (failure && !partial) throw new IncompleteResponse(failure);
+          if (!isolated && (compactAfterTurn === 'overflow' || failure === 'context limit reached')) {
+            compactAfterTurn = undefined;
+            const pending = turn.retry ? summaries.get(actor)! : newPending();
+            pending.retrying = false;
+            if (turn.retry) {
+              for (const [id, author] of combined!.ids) pending.ids.set(id, author);
+              for (const [id, anchor] of combined!.anchors) pending.anchors.set(id, anchor);
+              for (const id of combined!.unverified) pending.unverified.add(id);
+              for (const [id, text] of combined!.evidence) pending.evidence.set(id, text);
+            } else collect(actor, pending, turn.messages);
+            pending.interrupted = new Set(turn.messages.map(row => row.publication));
+            summaries.set(actor, pending);
+            if (combined?.interrupted) {
+              const required = /(?:resulted in|requested|request has) (\d+) tokens/i.exec(reply.errorMessage ?? '')?.[1];
+              reportDirect(pending.ids.keys(), 'unavailable');
+              pending.repeatedOverflow = true;
+              journal.record(actor, 'exchange', 1, 'paused', 'Background', scope.ref);
+              pending.failure = `context overflow. Required: ${required ?? 'unknown'} tokens. Capacity: ${choices[i].contextWindow || 'unknown'} tokens`;
+              notify(`${display(actor)} paused: ${pending.failure}. ${pending.ids.size} pending.`);
+            } else void summarize(actor, pending);
+            throw new IncompleteResponse('context limit reached');
+          }
+          if (failure && !partial) {
+            if (reply.stopReason === 'error') retry();
+            throw new IncompleteResponse(failure);
+          }
           action = partial ? { kind: 'publish', text: limitReport(reply.content) } : parse(reply.content);
           if (action) {
             // A temporary format retry does not update the public session.
             if (!isolated && pendingHistory === earlier.get(actor)) {
               pendingHistory.splice(0, count);
               if (input && publicInput) remember(actor, publicInput.anchor, input);
+              for (const row of recovered) remember(actor, combined!.anchors.get(row.publication)!, row);
             }
             break;
           }
           if (attempt || config.invalid !== 'retry once') throw new InvalidAction();
+          op.end('failed');
+          op = liveStatus.start(actor, 'response', kind, config.timeout * 1000, Number(turn.retry) + 1, scope.ref);
         }
         // The model can echo Pi's synthetic history boundary. It is not a post.
-        if (action.kind === 'silent' || /^turn complete\.?$/i.test(action.text.trim())) return 'declined';
+        const publications = turn.messages.map(m => m.publication);
+        if (action.kind === 'silent' || /^turn complete\.?$/i.test(action.text.trim())) {
+          op.end('silent');
+          reportDirect(publications, 'intentional silence');
+          return 'declined';
+        }
+        op.end('replied');
+        reportDirect(publications, 'response');
         const { text } = action;
-        const draft = { actor, text, partial };
+        const draft: Proposal = { actor, text, ref: scope.ref, partial, recipient: 'recipient' in action && typeof action.recipient === 'string' ? action.recipient : undefined };
+        if (!draft.recipient && !partial) {
+          const { targets, quiet } = recognize(text);
+          // A rename during review must not turn a directed draft into a broadcast.
+          if (targets.length === 1) { draft.recipient = targets[0]; draft.quiet = !!quiet; }
+        }
         const waiting = policy.count(actor) >= config.drafts;
-        switch (policy.propose(draft)) {
-          case 'deny': return 'denied';
+        const decision = policy.propose(draft);
+        journal.record(actor, 'delivery', 1, decision === 'deny' ? 'blocked' : decision === 'approve' ? waiting ? 'discarded' : 'held' : 'started', blocksPrompt(kind) ? 'Blocking' : 'Background', scope.ref);
+        switch (decision) {
+          case 'deny': return 'publication denied';
           case 'approve':
             notify(`${display(actor)}: ${waiting ? 'New proposal discarded. Earlier draft' : 'Draft'} awaiting review. /participants review ${actor} (${policy.count(actor)} pending)`);
             return waiting ? 'discarded' : 'held';
@@ -562,29 +855,47 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
             // Charge it before publish() can synchronously submit another input.
             if (!automaticAtStart) chargeAutomaticCall(budget);
             publish(draft);
+            journal.record(actor, 'delivery', 1, 'complete', blocksPrompt(kind) ? 'Blocking' : 'Background', scope.ref);
             return 'submitted' as const;
         }
       } catch (error) {
         if (!turn.signal.aborted) {
           const reason = error instanceof InvalidAction ? 'invalid participant action'
             : error instanceof IncompleteResponse ? error.message : undefined;
-          if (reason) progress.failed(actor, reason);
+          if (reason) progress?.failed(actor, reason);
           notify(reason ? `${display(actor)}: ${reason}. No message published.`
             : `${display(actor)}: participant request or publication failed.`);
         }
         throw error;
+      } finally {
+        turn.signal.removeEventListener('abort', aborted);
+        op.end('failed');
+        finishResponse();
+        if (compactAfterTurn && current() && !turn.signal.aborted && !stopped(actor)) {
+          const pending = turn.retry ? summaries.get(actor)! : newPending();
+          pending.retrying = false;
+          summaries.set(actor, pending);
+          void summarize(actor, pending, scope.ref);
+        }
       }
     }));
-    const scheduler = createScheduler(host, adapters, { progress: event => {
+    const scheduler = createScheduler(host, adapters, { defer(actor, messages) {
+      const pending = summaries.get(actor) ?? peerBacklog.get(actor);
+      if (!pending) return false;
+      collect(actor, pending, messages);
+      journal.record(actor, 'delivery', 1, 'deferred', 'Background', pending.ref);
+      return true;
+    }, progress: event => {
       const id = serialLive.values().next().value;
-      if (id) scopes.get(id)?.progress.progress(event);
+      if (id) scopes.get(id)?.progress?.progress(event);
     }, preferences: {
       // A publication accepted as native input is also visible to its author.
-      get live() { return serialLive; }, eligible, nativeInputs: true,
+      get live() { return serialLive; }, eligible: actor => serialEligible(actor), nativeInputs: true,
       parallel: () => settings().execution === 'parallel',
       runs: () => settings().runs || Math.max(6, choices.length),
       listOrder: () => settings().priority === 'list order',
       timeoutMs: actor => settings(actor).timeout * 1000,
+      compactionTimeoutMs: actor => settings(actor).compactionTimeout * 1000,
     } });
     if (continuity) {
       for (const { identity, actor } of retained) {
@@ -604,7 +915,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
     let dialog: AbortController | undefined, privateActor: string | undefined;
     async function dm(target: string, ui: ExtensionContext['ui']) {
       if (dialog) return ui.notify('Close the current private message first.', 'warning');
-      const finished = activity();
+      const finished = activity('private conversation', target);
       const owner = dialog = new AbortController();
       const { signal } = owner;
       const valid = () => current() && !signal.aborted;
@@ -619,7 +930,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
           actor = actors.find(a => name(a) === selected);
         }
         if (!actor || !valid()) return;
-        if (individual.has(actor)) return ui.notify(`${display(actor)} is paused. Resume this participant first.`, 'warning');
+        if (stopped(actor)) return ui.notify(`${display(actor)} is paused. Resume this participant first.`, 'warning');
         privateActor = actor;
         const recipient = name(actor);
         const blocked = () => blockedSource(actor, 'O');
@@ -648,8 +959,13 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         const cancel = ui.select(`Private · Waiting for ${recipient}`, ['Cancel request'],
           { signal: AbortSignal.any([signal, waiting.signal, timeout]) }).then(() => undefined);
         let answer: string | undefined;
+        const op = liveStatus.start(actor, 'private', 'private conversation', config.privateTimeout * 1000);
         try { answer = await Promise.race([cancel, request()]); }
-        finally { waiting.abort(); await cancel; }
+        catch (error) { op.end('failed'); throw error; }
+        finally {
+          op.end(timeout.aborted ? 'timeout' : answer ? 'complete' : 'cancelled');
+          waiting.abort(); await cancel;
+        }
         if (!valid()) return;
         if (timeout.aborted) return ui.notify('Private request timed out. Use /dm to try again.', 'warning');
         if (!answer) return;
@@ -718,7 +1034,9 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         const blocked = sharesEvidence(actor) && (stopped(actor) ? 'paused' : blockedSource(actor, 'T'));
         const last = history.find(run => run.actor === actor);
         const result = last ? descriptions[last.reason ?? last.status] : 'none';
-        const summary = `${individual.has(actor) ? 'Paused · ' : ''}${name(actor)}: ${policy.mode(actor)}${includeActivity && policy.pending(actor) ? ' (draft)' : ''}; File access: ${fileState(actor).state}; Share tool results: ${config.evidence}${blocked ? ` (${blocked})` : ''}; Public cache: ${modelLimits(choices[i]).cache(config.cache)}`;
+        const pending = summaries.get(actor);
+        const phase = pending ? `${pending.failure ? 'Paused: ' + pending.failure : pending.retrying ? 'Retrying response' : 'Compacting'} · ${pending.ids.size} pending · ` : individual.has(actor) ? 'Paused · ' : '';
+        const summary = `${phase}${name(actor)}: ${policy.mode(actor)}${includeActivity && policy.pending(actor) ? ' (draft)' : ''}; File access: ${fileState(actor).state}; Share tool results: ${config.evidence}${blocked ? ` (${blocked})` : ''}; Public cache: ${modelLimits(choices[i]).cache(config.cache)}`;
         const line = includeActivity ? `${summary}; last run: ${result}` : summary;
         if (!showInstructions) return line;
         const state = instructionState(overrides.get(actor)!);
@@ -726,6 +1044,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         return `${line}\nPublic instructions (${state}):\n  ${text.replaceAll('\n', '\n  ')}`;
       });
       if (interrupted) participants.push(`Interrupted ${interrupted.actor}. After review use /participants abandon ${interrupted.id}`);
+      if (showInstructions && includeActivity) participants.unshift(liveStatus.status(), journal.summary());
       return participants.join(showInstructions ? '\n\n' : '; ');
     }
     if (continuity && generation) {
@@ -736,6 +1055,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
     }
     return {
       current, status, dm,
+      publication(actor: string) { return liveStatus.start(actor, 'publication', 'publication', undefined); },
       continuity(remaining: Member[]): Continuity {
         const sources = new Set(['O', 'P', 'T', ...remaining.map(m => m.actor)]);
         const rules = workspace.deliveryRules(main);
@@ -756,6 +1076,8 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         ++epoch;
         for (const actor of actors) {
           resumed.set(actor, epoch);
+          summaries.delete(actor);
+          peerBacklog.delete(actor);
           scheduler.cancelActor(actor);
           interruptions.get(actor)!.abort();
           if (!stopped(actor)) interruptions.set(actor, new AbortController());
@@ -838,8 +1160,8 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         const access = { files: files.enabled(actor) ? config.reads ? 'Read' : 'Read (0)' : 'Off',
           tools: config.evidence === 'on demand' ? 'On demand' : config.evidence === 'on' ? 'On' : 'Off',
           auto: config.trigger === 'on' ? 'On' : 'Off', publishing: { allow: 'Automatic', approve: 'Approval', deny: 'Never' }[policy.mode(actor)] };
-        return { actor, name: display(actor), model, mode: publicationLabels[policy.mode(actor)], drafts, access, individuallyPaused: individual.has(actor),
-          detail: `${name(actor)} · ${individual.has(actor) ? 'Paused' : 'Active'} · ${drafts} drafts · Main auto-reply: ${access.auto}\n${file.label} · Tool results: ${blockedSource(actor, 'T') ?? config.evidence} · ${Object.keys(overrides.get(actor)!).length} overrides\nInstructions: ${instructionState(overrides.get(actor)!)} · Public context: ${context} · Compact at ${config.compactThreshold}% · ${excluded} sources excluded` };
+        return { actor, name: display(actor), model, mode: publicationLabels[policy.mode(actor)], drafts, access, individuallyPaused: stopped(actor),
+          detail: `${name(actor)} · ${stopped(actor) ? 'Paused' : 'Active'} · ${drafts} drafts · Main auto-reply: ${access.auto}\n${file.label} · Tool results: ${blockedSource(actor, 'T') ?? config.evidence} · ${Object.keys(overrides.get(actor)!).length} overrides\nInstructions: ${instructionState(overrides.get(actor)!)} · Public context: ${context} · Compact at ${config.compactThreshold}% · ${excluded} sources excluded` };
       },
       async offerNames(ui: ExtensionContext['ui'], start = 0) {
         for (const actor of actors.slice(start)) {
@@ -921,7 +1243,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
           actions['Effective settings and permissions'] = ['summary', actor];
           actions['Rename'] = ['name', actor];
           if (names.has(actor)) actions[`Reset name to ${actor}`] = ['name', actor, '-'];
-          actions[individual.has(actor) ? 'Resume participant' : 'Pause participant'] = [individual.has(actor) ? 'resume' : 'pause', actor];
+          actions[stopped(actor) ? 'Resume participant' : 'Pause participant'] = [stopped(actor) ? 'resume' : 'pause', actor];
           actions['Remove'] = ['remove', actor];
           menu[name(actor)] = actions;
         }
@@ -938,6 +1260,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         closed = true;
         progress.close();
         earlier.clear();
+        liveStatus.close();
         sessions.close();
         files.close();
         for (const scope of scopes.values()) scope.evidence.clear();
@@ -966,54 +1289,86 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
           }
         };
       },
-      address(text: string, { author, unverified }: Origin) {
-        // Skip only an explicit silence instruction to Main, never arbitrary prose.
-        // Preserve the complete operator text for the participant and transcript.
-        const silence = /^\s*(@?[\p{L}\p{N}_-]+)[,:]\s+(?:please\s+)?(?:stay silent|remain silent|do not (?:reply|respond))[.!]?(?:\s+|$)/iu.exec(text);
-        const primary = ctx.model?.id.split(/[-_/]/).at(-1)?.toLowerCase();
-        const first = silence?.[1].replace(/^@/, '').toLowerCase();
-        const quiet = silence && (first === 'main' || first === 'p' || first === primary);
-        const address = quiet ? text.slice(silence[0].length) : text;
-        function unmatched() {
+      resolveDirect(query: RouteQuery) {
+        const { text, identity } = query;
+        const { targets, quiet } = recognize(text);
+        if (!identity && !targets.length && !quiet) return;
+        const recipient = identity ? identities.find(member => member.id === identity)
+          : targets.length === 1 ? identities.find(member => member.actor === targets[0]) : undefined;
+        query.route = { identity: recipient?.id, label: recipient && display(recipient.actor), send: async (onRetry, ref) => {
+          if (!recipient || !current() || settings(recipient.actor).direct !== 'on') {
+            notify('The intended participant is unavailable. Step skipped.');
+            return 'unavailable';
+          }
+          const actor = recipient.actor, signal = interruptions.get(actor)!.signal;
+          let request: Promise<void> | undefined, publication: string | undefined;
+          let resolve!: (result: StepOutcome) => void;
+          const receipt = new Promise<StepOutcome>(done => { resolve = done; });
+          let retry = false;
+          const abort = () => {
+            complete('unavailable');
+            if (current()) notify(`${display(actor)} is unavailable. Step skipped.`);
+          };
+          const complete = (outcome: StepOutcome) => {
+            if (publication) directReceipts.delete(publication);
+            if (publication && outcome === 'retry pending') retryReceipts.set(publication, complete);
+            else {
+              if (publication) retryReceipts.delete(publication);
+              signal.removeEventListener('abort', abort);
+            }
+            if (retry) onRetry(outcome);
+            else resolve(outcome);
+            retry = outcome === 'retry pending';
+          };
+          this.address(text, { unverified: false, ref }, actor, work => { request = work; }, id => {
+            publication = id;
+            directReceipts.set(id, complete);
+            signal.addEventListener('abort', abort, { once: true });
+          }, complete);
+          await request;
+          if (!publication) resolve('unavailable');
+          else if (summaries.get(actor)?.failure) directReceipts.get(publication)?.('unavailable');
+          else if (!retry && !summaries.get(actor)?.ids.has(publication) && !peerBacklog.get(actor)?.ids.has(publication))
+            directReceipts.get(publication)?.('failed');
+          return receipt;
+        } };
+      },
+      address(text: string, { author, unverified, ref }: Origin, selected?: string, scheduled?: (task: Promise<void>) => void, track?: (id: string) => void, skip?: (reason: StepOutcome) => void) {
+        const { targets, quiet } = selected ? { targets: [selected], quiet: false } : recognize(text);
+        if (!targets.length) {
           if (!quiet) return false;
           notify('Message not delivered. Main must stay silent. Specify an active participant, for example @A.');
           return true;
         }
-        const match = /^\s*(?:@([\p{L}\p{N}_-]+)[,:]?|([\p{L}\p{N}_-]+)[,:])\s+\S/u.exec(address);
-        if (!match) return unmatched();
-        const key = (match[1] ?? match[2]).toLowerCase();
-        const rule = settings().addresses;
-        if (!match[1] && rule !== 'names and @slots') return unmatched();
-        const targets = actors.filter(a => settings(a).direct === 'on' &&
-          ((rule !== '@slots only' && nickname(a)?.toLowerCase() === key) || (match[1] && a.toLowerCase() === key)));
-        if (!targets.length) return unmatched();
         if (targets.length > 1) notify('More than one participant has this name. Use a slot, for example @A.');
         else if (stopped(targets[0])) notify('Participant requests are paused. Resume and send the message again.');
         else if (rest > 0) {
-          // Consume the same reserved input as nextRound(), but never turn
-          // a blocked direct question into a request for Main.
           rest--;
+          skip?.('limit');
           notify(`Message not delivered to ${display(targets[0])}. Auto-reply limit reached.`);
-        }
-        else {
+        } else {
           const actor = targets[0];
-          void enqueue(async (live, scope) => {
+          const task = enqueue(async (live, scope) => {
             if (!eligible(actor)) return notify('Participant requests are paused. Resume and send the message again.');
             if (rest > 0) {
               rest--;
+              skip?.('limit');
               return notify(`Message not delivered to ${display(actor)}. Auto-reply limit reached.`);
             }
             if (unverified && restrictedPeer(actor)) return notify(`Cannot verify the sender. Message not delivered to ${display(actor)}.`);
             const blocked = blockedSource(actor, author ?? 'O');
+            if (blocked) skip?.('prohibited');
             if (blocked) return notify(`Cannot deliver to ${display(actor)}. ${author ?? 'Operator'} messages are ${blocked}.`);
             const id = sender(author).send(randomUUID(), main, text, author === actor ? ['P'] : [actor]);
+            track?.(id);
             live.add(id);
             scopes.set(id, scope);
             if (unverified) scope.unverifiedPublication = id;
             // Pi does not save handled input. Keep both sides visible in the public transcript.
             await pi.sendMessage({ customType: 'operator', display: true, content: text, details: { recipient: actor } }, { triggerTurn: false });
             if (current() && eligible(actor)) await scheduler.resume(actor);
-          }, { author, unverified }).catch(() => notify(`Could not complete the request to ${display(actor)}. Check delivery and participant status.`));
+          }, { author, unverified, ref }).catch(() => notify(`Could not complete the request to ${display(actor)}. Check delivery and participant status.`));
+          scheduled?.(task);
         }
         return true;
       },
@@ -1085,8 +1440,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
             policy.take(draft);
             return notify('Draft discarded.');
           }
-          // A reviewed draft is a new user input. Do not schedule a second,
-          // author-labelled peer turn before Pi processes the input.
+          // Resolve permissions and visibility again at approval time.
           publish(draft);
           policy.take(draft);
           if (draft.partial) notify(`${display(actor)}: Output limit reached · Report path published`);
@@ -1128,9 +1482,32 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
         }
         if ((cmd === 'pause' || cmd === 'resume') && args.length === 2 && actors.includes(actor)) {
           const stop = cmd === 'pause';
+          const pending = summaries.get(actor);
+          if (stop && pending?.failure) return notify(`${display(actor)} is already paused. ${pending.ids.size} pending.`);
+          if (!stop && pending?.failure) {
+            if (pending.repeatedOverflow) {
+              pending.failure = undefined;
+              journal.record(actor, 'exchange', 1, 'resumed', 'Background', pending.ref);
+              resumed.set(actor, ++epoch);
+              releaseInputs(actor, pending);
+              return;
+            }
+            const choices = ['Retry compaction now', 'Resume with existing context', 'Start with fresh context'];
+            const choice = await ui.select(`${display(actor)}: ${pending.failure}. ${pending.ids.size} pending.`, choices);
+            if (!choice || !choices.includes(choice) || !current() || summaries.get(actor) !== pending) return;
+            if (choice === choices[2]) sessions.reset(actor, 'public');
+            pending.failure = undefined;
+            journal.record(actor, 'exchange', 1, 'resumed', 'Background', pending.ref);
+            resumed.set(actor, ++epoch);
+            if (choice === choices[0]) void summarize(actor, pending);
+            else releaseInputs(actor, pending);
+            return;
+          }
           if (stop !== individual.has(actor)) {
+            journal.record(actor, 'exchange', 1, stop ? 'paused' : 'resumed', 'Background');
             if (stop) {
               individual.add(actor);
+              if (pending) pending.retrying = false;
               if (actors.every(stopped)) progress.close();
               scheduler.cancelActor(actor);
               interruptions.get(actor)!.abort();
@@ -1139,6 +1516,7 @@ function connect(pi: ExtensionAPI, submit: Submit, ctx: ExtensionContext, choice
               individual.delete(actor);
               resumed.set(actor, ++epoch);
               interruptions.set(actor, new AbortController());
+              if (pending) releaseInputs(actor, pending);
             }
             changed();
           }
@@ -1201,9 +1579,10 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   let inputVersion = 0, preflightEpoch = -1;
   let turnEpoch = -1;
   let turn: ReturnType<typeof renderedExchange> | undefined;
+  let endPendingExchange: (() => void) | undefined;
   let unverifiedInput = false, turnOrigin: Origin = { unverified: true };
   // Only Pi can mint a receipt. Never match a publication by text or queue position.
-  const submissions = new WeakMap<object, { author: string; current: () => boolean }>();
+  const submissions = new WeakMap<object, { author: string; current: () => boolean; mainOnly?: boolean }>();
   const accepted = new WeakMap<object, { text: string; epoch: number; owner: NonNullable<typeof active>; origin: Origin }>();
   function receiptOf(event: object) {
     return 'submissionReceipt' in event && event.submissionReceipt && typeof event.submissionReceipt === 'object'
@@ -1220,7 +1599,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   // Old sessions have separate publication entries. New stock TUI posts carry
   // the author and body in one queue item, including on session replay.
   let tui: Awaited<ReturnType<typeof loadTui>> | undefined;
-  const stockPosts = new WeakMap<object, { owner: NonNullable<typeof active>; epoch: number; text: string }>();
+  const stockPosts = new WeakMap<object, { owner: NonNullable<typeof active>; epoch: number; text: string; author?: string; mainOnly?: boolean; delivered(): void }>();
   const palette = [39, 171, 42, 214, 75, 203, 44, 141, 178, 112];
   let measure = (s: string) => s.replace(/[^\x00-\x7f]/g, 'xx').length;
   function heading(data?: Byline) {
@@ -1257,33 +1636,45 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   // receipts must never authenticate a later Pi input event.
   let held = submissionQueue();
   let literal = held.extension();
-  const owners = new WeakMap<Receipt, { current: () => boolean; author?: string; signal?: AbortSignal; bindDisplay?: BindDisplay }>();
+  const owners = new WeakMap<Receipt, { current: () => boolean; author?: string; signal?: AbortSignal; bindDisplay?: BindDisplay; mainOnly?: boolean; delivered(): void }>();
   let compacting = false, nativeCompaction = false;
   let drain: NodeJS.Immediate | undefined;
-  function handoff(text: string, current: () => boolean, author?: string, signal?: AbortSignal, bindDisplay?: BindDisplay) {
+  const deliveries = new Set<() => void>();
+  function publication(author?: string) {
+    const end = report('publication', author);
+    const delivered = () => { deliveries.delete(delivered); end(); };
+    deliveries.add(delivered);
+    return delivered;
+  }
+  function handoff(text: string, current: () => boolean, author?: string, signal?: AbortSignal, bindDisplay?: BindDisplay, mainOnly?: boolean) {
     const generation = held;
     const valid = () => generation === held && current();
     if (typeof bindDisplay === 'object') {
-      if (!active || active.address(text, { unverified: true })) return;
-      // Only this exact live submission can start a round. Display metadata
-      // is not a delivery receipt and cannot grant access to restricted peers.
-      stockPosts.set(bindDisplay, { owner: active, epoch: active.epoch, text });
-      pi.sendMessage({ customType: postType, content: text, details: bindDisplay, display: true },
-        { triggerTurn: true, deliverAs: 'steer' });
+      if (!active) return;
+      // Use only the live sender binding for access checks. Never infer an
+      // author from a display name, saved metadata or matching text.
+      const delivered = publication(author);
+      stockPosts.set(bindDisplay, { owner: active, epoch: active.epoch, text, author, mainOnly, delivered });
+      try {
+        pi.sendMessage({ customType: postType, content: text, details: bindDisplay, display: true },
+          { triggerTurn: true, deliverAs: 'steer' });
+      } catch (error) { delivered(); throw error; }
       return;
     }
     const options = { deliverAs: 'steer' as const, expandPromptTemplates: false,
       ...(nativeCompaction && { compactionCurrent: valid }),
       onSubmission(receipt: object, outcome?: Promise<string>, withdraw?: () => void) {
         bindDisplay?.(receipt);
-        submissions.set(receipt, { author: author ?? 'O', current: valid });
+        submissions.set(receipt, { author: author ?? 'O', current: valid, mainOnly });
         if (withdraw && signal) {
           if (signal.aborted) withdraw();
           else signal.addEventListener('abort', withdraw, { once: true });
         }
         // Consumption can precede the async message_start handler. It owns
         // the accepted record; all other outcomes invalidate it immediately.
+        const delivered = outcome && publication(author);
         void outcome?.then(result => {
+          delivered?.();
           if (withdraw) signal?.removeEventListener('abort', withdraw);
           submissions.delete(receipt);
           if (result !== 'consumed') accepted.delete(receipt);
@@ -1291,15 +1682,16 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
       } };
     pi.sendUserMessage(text, options);
   }
-  const submit: Submit = (text, current, author, signal, bindDisplay) => {
+  const submit: Submit = (text, current, author, signal, bindDisplay, mainOnly) => {
     if (!current()) return;
-    if (!nativeCompaction && (compacting || drain || held.size)) owners.set(literal.submit(text, 'steer'), { current, author, signal, bindDisplay });
-    else handoff(text, current, author, signal, bindDisplay);
+    if (!nativeCompaction && (compacting || drain || held.size)) owners.set(literal.submit(text, 'steer'), { current, author, signal, bindDisplay, mainOnly, delivered: publication(author) });
+    else handoff(text, current, author, signal, bindDisplay, mainOnly);
   };
   function replaceQueue() {
     nativeCompaction = compacting = false;
     if (drain) clearImmediate(drain);
     drain = undefined;
+    for (const end of deliveries) end();
     held.close();
     held = submissionQueue();
     literal = held.extension();
@@ -1315,9 +1707,10 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
         const [{ receipt, text }] = batch.items;
         const owner = owners.get(receipt);
         owners.delete(receipt);
+        owner?.delivered();
         if (!owner?.current()) { batch.finish('rejected'); continue; }
         try {
-          handoff(text, owner.current, owner.author, owner.signal, owner.bindDisplay);
+          handoff(text, owner.current, owner.author, owner.signal, owner.bindDisplay, owner.mainOnly);
           batch.finish('handedOff');
         } catch {
           batch.finish('rejected');
@@ -1378,11 +1771,43 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   }
   let idleMain = false, thresholdMain = false;
   const idleListeners: Array<() => void> = [];
-  function activity() {
+  let history: Diagnostics | undefined;
+  function journalFor(ctx: ExtensionContext) {
+    const session = ctx.sessionManager.getSessionId();
+    const path = ctx.sessionManager.getSessionFile?.() ? join(dir, `${digest([session])}.diagnostics.sqlite`) : undefined;
+    return history ??= diagnostics(path, () => {
+      const values = effective(defaultsFor(session).values);
+      return { days: values.diagnosticDays, mb: values.diagnosticMB };
+    }, () => ctx.ui.notify('Cannot save participant diagnostics. Pi will try again.', 'warning'));
+  }
+  pi.registerCommand('diagnostics', {
+    description: 'Show up to 100 events. Filters: actor, operation, from, to, cycle, prompt, failure.',
+    handler: async (args, ctx) => {
+      try { ctx.ui.notify(await journalFor(ctx).inspect(args), 'info'); }
+      catch (error) { ctx.ui.notify(String(error), 'warning'); }
+    },
+  });
+  const reportActivity = activities(pi);
+  function report(kind: Kind, actor?: string) {
+    const end = reportActivity(kind, actor);
+    if (kind !== 'automatic exchange' && kind !== 'peer exchange' && kind !== 'publication') return end;
+    if (kind === 'publication' && actor && active) {
+      const op = active.publication(actor);
+      return () => { end(); op.end('complete'); };
+    }
+    const operation = kind === 'publication' ? 'publication' : 'exchange';
+    const label = blocksPrompt(kind) ? 'Blocking' : 'Background';
+    const log = history;
+    log?.record(actor ?? '-', operation, 1, 'started', label);
+    return () => { end(); log?.record(actor ?? '-', operation, 1, 'complete', label); };
+  }
+  function activity(kind: Kind, actor?: string) {
+    const end = report(kind, actor);
+    if (kind !== 'automatic exchange' && kind !== 'private conversation') return end;
     let done!: () => void;
     const completion = new Promise<void>(resolve => { done = resolve; });
     pi.events.emit('narada:participant-work', completion);
-    return done;
+    return () => { end(); done(); };
   }
   const toolRendering = observeTools(pi, () => turn);
   const tool = 'manage_participants';
@@ -1449,6 +1874,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     setManagement();
     const old = active;
     active = undefined; inputs.clear(); turn = undefined;
+    endPendingExchange?.();
     consumed.length = 0;
     settleMain = undefined;
     pendingRepeat = undefined;
@@ -1460,10 +1886,11 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   async function switchRoster(ctx: ExtensionContext, choices: Choice[], continuing: Member[]) {
     const previous = active;
     const defaults = defaultsFor(ctx.sessionManager.getSessionId());
-    const owner = active = connect(pi, submit, ctx, choices, createSessions, dir, defaults, activity, () => persist(ctx), continuing, previous?.continuity(continuing));
+    const owner = active = connect(pi, submit, ctx, choices, createSessions, dir, defaults, journalFor(ctx), activity, () => persist(ctx), continuing, previous?.continuity(continuing));
     persist(ctx);
     inputs.clear();
     turn = undefined;
+    endPendingExchange?.();
     await previous?.close(true);
     return owner;
   }
@@ -1569,7 +1996,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
         requireGrant(cmd);
         if (words.length !== 2 || !member) throw Error('Select one connected participant.');
         owner.checkChange();
-        if (cmd === 'compact') result = await owner.compactParticipant(scope).finally(activity()) ?? 'Compaction stopped.';
+        if (cmd === 'compact') result = await owner.compactParticipant(scope) ?? 'Compaction stopped.';
         else { owner.clearMemory(scope); result = `Cleared memory for ${scope}.`; }
       } else {
         if (cmd === 'status' || (cmd === 'delivery' && scope === 'show') || (cmd === 'context' && action === 'show')) requireGrant('view');
@@ -1585,6 +2012,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     for (const unsubscribe of idleListeners.splice(0)) unsubscribe();
     idleMain = thresholdMain = false;
     await disconnect();
+    await history?.close(); history = undefined;
   });
   pi.on('session_start', async (event, ctx) => {
     for (const unsubscribe of idleListeners.splice(0)) unsubscribe();
@@ -1643,7 +2071,9 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
         return editor;
       });
     }
-    idleListeners.push(pi.events.on('narada:repeat-dispatch', data => {
+    idleListeners.push(pi.events.on('narada:repeat-recipient', data => {
+      if (active?.current()) active.resolveDirect(data as RouteQuery);
+    }), pi.events.on('narada:repeat-dispatch', data => {
       if (active?.current()) pendingRepeat = data as RepeatDispatch;
     }), pi.events.on('narada:idle-main', state => { idleMain = state === true; }),
     pi.events.on('narada:threshold-main', state => { thresholdMain = state === true; }),
@@ -1656,6 +2086,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     const legacy = reloads.get(manager);
     reloads.delete(manager);
     await disconnect();
+    void history?.close(); history = undefined;
     if (!ctx.hasUI || ctx.mode !== 'tui' || !['startup', 'reload', 'resume'].includes(event.reason)) return;
     try {
       const session = manager.getSessionId();
@@ -1681,7 +2112,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
           // Do not restart requests that the operator stopped in an older session.
           return { model, actor, identity, nickname, mode, overrides, fileAccess, individuallyPaused: saved.paused || individuallyPaused };
         });
-        active = connect(pi, submit, ctx, retained.map(m => m.model), createSessions, dir, defaultsFor(session), activity,
+        active = connect(pi, submit, ctx, retained.map(m => m.model), createSessions, dir, defaultsFor(session), journalFor(ctx), activity,
           () => persist(ctx), retained, undefined, disk?.log, disk?.retainPublic === true);
       }
       if (disk?.grants) setManagement(ctx, disk.grants, disk.legacyContext);
@@ -1696,8 +2127,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   pi.on('session_compact', async (event, ctx) => {
     try {
       if (idleMain || thresholdMain || !active?.current() || event.reason !== 'manual') return;
-      const done = activity();
-      try { await active.compactWithMain(); } finally { done(); }
+      await active.compactWithMain();
     } finally { release(ctx); }
   });
   pi.on('session_tree', async (_, ctx) => {
@@ -1718,8 +2148,8 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     const submission = receipt && submissions.get(receipt);
     if (submission && !submission.current()) return { action: 'handled' };
     const unverified = !submission && event.source !== 'interactive';
-    const origin = { author: submission?.author === 'O' ? undefined : submission?.author, unverified };
-    if (!dispatch && !event.images?.length && active.address(event.text, origin)) return { action: 'handled' };
+    const origin = { author: submission?.author === 'O' ? undefined : submission?.author, unverified, mainOnly: submission?.mainOnly };
+    if (!dispatch && !origin.author && !event.images?.length && active.address(event.text, origin)) return { action: 'handled' };
     if (receipt) {
       accepted.set(receipt, { owner: active, origin, epoch: active.epoch, text: event.text });
       inputVersion++;
@@ -1746,6 +2176,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     const details = message?.customType === postType ? message.details : undefined;
     const key = details && typeof details === 'object' ? details : undefined;
     const post = key && stockPosts.get(key);
+    post?.delivered();
     if (key) stockPosts.delete(key);
     const stock = post && post.owner === active && message?.content === post.text ? post : undefined;
     const input = user && consent ? event.prompt : stock?.text;
@@ -1753,12 +2184,18 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     const dispatch = pendingRepeat?.current() && pendingRepeat.owns() ? pendingRepeat : undefined;
     if (dispatch) pendingRepeat = undefined;
     turnEpoch = stock?.epoch ?? entry?.epoch ?? preflightEpoch;
-    turnOrigin = entry?.origin ?? { unverified: !!stock || unverifiedInput };
-    if (input) active?.prepareMain(!dispatch && (!!turnOrigin.author || turnOrigin.unverified));
-    const round = input && (dispatch ? !!dispatch.prompt : active?.nextRound());
-    settleMain = input && !round && !dispatch ? active?.mainOnly(input, turnOrigin, turnEpoch) : undefined;
+    turnOrigin = entry?.origin ?? (stock ? { unverified: false, author: stock.author, mainOnly: stock.mainOnly } : { unverified: unverifiedInput });
+    if (dispatch?.prompt) turnOrigin = { unverified: false, ref: dispatch.ref };
+    if (input) active?.prepareMain(!!turnOrigin.author || turnOrigin.unverified);
+    const shared = input && (dispatch ? dispatch.prompt : input);
+    const round = shared && active?.nextRound() && !turnOrigin.mainOnly;
+    settleMain = shared && !round && !turnOrigin.mainOnly ? active?.mainOnly(shared, turnOrigin, turnEpoch) : undefined;
     turn = active?.current() && input && round
       ? renderedExchange(dispatch?.prompt ?? input, active.captureEvidence()) : undefined;
+    // Cover the interval between Main becoming idle and enqueue(), including
+    // rendering and earlier settlement hooks from other extensions.
+    endPendingExchange?.();
+    endPendingExchange = turn ? report('automatic exchange') : undefined;
     repeatTurn = !!turn && !!dispatch;
     if (turn && dispatch) {
       const exchange = turn;
@@ -1768,13 +2205,17 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     }
   });
   pi.on('message_start', event => {
+    if (event.message.role === 'custom' && event.message.customType === postType) {
+      const key = event.message.details;
+      if (key && typeof key === 'object') stockPosts.get(key)?.delivered();
+    }
     // Queued inputs have no before_agent_start. Only the actual consumed
     // message can authorize recall. Withdrawal emits no message_start.
     const receipt = receiptOf(event);
     if (!receipt || event.message.role !== 'user') return;
     const entry = accepted.get(receipt);
     accepted.delete(receipt);
-    if (!entry || entry.owner !== active || !active?.current()) return;
+    if (!entry || entry.origin.mainOnly || entry.owner !== active || !active?.current()) return;
     const content = event.message.content;
     const text = typeof content === 'string' ? content : content.length === 1 && content[0].type === 'text' ? content[0].text : undefined;
     if (text === entry.text) consumed.push(active.mainOnly(text, entry.origin, entry.epoch, true));
@@ -1803,6 +2244,10 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
     if (!repeatTurn) await finishExchange('aborted' in event && event.aborted === true, ctx, false);
   });
   async function finishExchange(aborted: boolean, ctx: ExtensionContext, repeat: boolean) {
+    const done = endPendingExchange;
+    try { await deliverExchange(aborted, ctx, repeat); } finally { done?.(); }
+  }
+  async function deliverExchange(aborted: boolean, ctx: ExtensionContext, repeat: boolean) {
     const finished = turn, owner = active;
     const result = aborted ? 'Main cancelled' : completedSilently ? '' : 'Main stopped';
     settleMain?.(result);
@@ -1902,7 +2347,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
             group: compaction ? 'Compaction' : fileLimits ? 'File limits' : undefined, direct: compaction || fileLimits,
             compactNow: actor && previous ? async () => {
               if (active !== previous || session !== ctx.sessionManager.getSessionId()) return;
-              const result = await previous.compactParticipant(actor).finally(activity());
+              const result = await previous.compactParticipant(actor);
               if (result && active === previous && previous.current()) await ctx.ui.select(result, ['Back']);
             } : undefined,
           };

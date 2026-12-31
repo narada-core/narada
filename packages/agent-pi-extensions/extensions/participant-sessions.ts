@@ -1,9 +1,11 @@
-import { createAgentSession, createExtensionRuntime, ModelRuntime, SessionManager, SettingsManager,
+import { calculateContextTokens, createAgentSession, createExtensionRuntime, ModelRuntime, SessionManager, SettingsManager, shouldCompact,
   type AgentSession, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { Choice, Completion } from './participant-files.js';
 import type { Meter } from './participant-usage.js';
+import { compactionFailure, type ReportFailure } from './participant-compaction.js';
 import { effective } from './participant-settings.js';
 import type { PublicFact } from './participant-memory.js';
+import type { StartActivity } from '../communication/scheduler.js';
 
 export type PublicRecall = { facts: PublicFact[]; tooLarge(): void };
 
@@ -12,13 +14,32 @@ export type Channel = 'public' | 'private' | 'retry';
 type Request = {
   actor: string; model: Choice; systemPrompt: string; content: string; channel: Channel; recall?: PublicRecall;
   options: NonNullable<Parameters<Completion>[2]>; meter: Meter; threshold?: number; routing?: boolean;
+  startActivity?: StartActivity; deferCompaction?(reason: 'threshold' | 'overflow'): void;
   tools: ToolDefinition[]; check(): void; allowed(name: string): boolean; accept?(reply: Reply): boolean;
 };
+// Text and reasoning events carry the cumulative block. A repeated snapshot
+// is not progress. Tool argument fragments do not always have a parsed block.
+function streamProgress(advance: () => void) {
+  const lengths = new Map<number, number>();
+  const fragments = new WeakSet<object>();
+  return (event: { delta: string; contentIndex: number; partial: { content: readonly unknown[] } }) => {
+    if (!event.delta || fragments.has(event)) return;
+    fragments.add(event);
+    const block = event.partial.content[event.contentIndex] as { text?: string; thinking?: string } | undefined;
+    const length = (block?.text ?? block?.thinking)?.length;
+    if (length !== undefined) {
+      if (length <= (lengths.get(event.contentIndex) ?? 0)) return;
+      lengths.set(event.contentIndex, length);
+    }
+    advance();
+  };
+}
+
 type Memory = Exclude<Channel, 'retry'>;
 export type Sessions = {
   publicContextPercent?(actor: string): number | undefined;
   run(request: Request): Promise<Reply>; reset(actor: string, scope?: 'public' | 'all'): void; close(): void;
-  compact(actor: string, channel: Memory, meter: Meter, signal: AbortSignal, threshold: number, minimum?: number): Promise<string>;
+  compact(actor: string, channel: Memory, meter: Meter, signal: AbortSignal, threshold: number, minimum?: number, advance?: () => void, report?: ReportFailure): Promise<string>;
 };
 
 function configureThreshold(session: AgentSession, model: Choice, percent: number) {
@@ -78,6 +99,7 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
   const publicSessions = new Map<string, Entry>();
   const privateSessions = new Map<string, Entry>();
   const active = new Map<AgentSession, { actor: string; channel: Channel }>();
+  const releasing = new WeakMap<AgentSession, Promise<void>>();
   const publicVersions = new Map<string, number>();
   const privateVersions = new Map<string, number>();
   let closed = false;
@@ -101,7 +123,7 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
       closed = true;
       for (const actor of new Set([...publicSessions.keys(), ...privateSessions.keys(), ...Array.from(active.values(), owner => owner.actor)])) reset(actor);
     },
-    async compact(actor, channel, meter, signal, threshold, minimum) {
+    async compact(actor, channel, meter, signal, threshold, minimum, advance, report) {
       const history = channel === 'public' ? publicSessions : privateSessions;
       const entry = history.get(actor);
       if (!entry) return 'no history';
@@ -124,14 +146,22 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
         active.set(session, { actor, channel });
         configureThreshold(session, entry.model, threshold);
         signal.addEventListener('abort', abort, { once: true });
-        const result = await session.compact();
-        if (history.get(actor) !== entry) return 'cancelled';
+        const stream = session.agent.streamFunction;
+        if (advance) session.agent.streamFunction = async (...args) => {
+          const events = await stream(...args);
+          const update = streamProgress(advance);
+          for await (const event of events) if ('delta' in event) update(event);
+          return events;
+        };
+        const result = await session.compact().finally(() => { session!.agent.streamFunction = stream; });
+        if (signal.aborted || history.get(actor) !== entry) return 'cancelled';
         if (result.usage) meter.compaction?.(entry.model, result.usage);
         return 'compacted';
       } catch (error) {
         // Provider errors can contain private text. Return only fixed status labels.
         if (error instanceof Error && error.message === 'Already compacted') return 'already compacted';
         if (error instanceof Error && error.message.startsWith('Nothing to compact')) return 'too short';
+        report?.(compactionFailure(error));
         return 'compaction failed';
       } finally {
         signal.removeEventListener('abort', abort);
@@ -142,7 +172,7 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
         }
       }
     },
-    async run({ actor, model, systemPrompt, content, channel, options, meter, tools, check, allowed, accept, routing, recall, threshold = effective({}).compactThreshold }) {
+    async run({ actor, model, systemPrompt, content, channel, options, meter, tools, check, allowed, accept, routing, recall, startActivity, deferCompaction, threshold = effective({}).compactThreshold }) {
       const history = channel === 'public' ? publicSessions : channel === 'private' ? privateSessions : undefined;
       // Format retries are public work, even though they use temporary sessions.
       const versions = channel === 'private' ? privateVersions : publicVersions;
@@ -157,6 +187,14 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
       const key = JSON.stringify([systemPrompt, tools.map(t => [t.name, t.description, t.parameters]), thinkingLevel]);
       const evidence: string[] = tools.map(t => t.name).filter(n => n === 'read' || n === 'shared_results');
       let entry = history?.get(actor);
+      // An aborted provider may still be rolling its branch back. A retry must
+      // not read that branch or overwrite the previous request's tool binding.
+      const cleanup = entry?.session && releasing.get(entry.session);
+      if (cleanup) {
+        await cleanup;
+        valid();
+        entry = history?.get(actor);
+      }
       if (entry?.restoring || (entry?.session && active.has(entry.session))) throw Error('Participant is busy');
       if (entry && entry.key !== key) {
         entry.session?.dispose();
@@ -201,7 +239,11 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
         if (!tool || !last || singleCall(last) !== name || !allowed(name)) throw Error('Invalid tool request');
         return tool.execute(...args);
       };
-      const abort = () => void session.abort();
+      let released: (() => void) | undefined;
+      const abort = () => {
+        releasing.set(session, new Promise(resolve => { released = resolve; }));
+        void session.abort();
+      };
       const stream = session.agent.streamFunction;
       // Pi persists the final assistant message before agent_end, then checks
       // for automatic compaction before prompt() returns. Branching after
@@ -211,7 +253,24 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
       const routable = (reply: Reply) => reply.stopReason === 'stop' || reply.stopReason === 'toolUse' ||
         (reply.stopReason === 'length' && routing && channel === 'public' && !!accept);
       let routed: Reply | undefined;
+      let thresholdDue = false, suspended = false, overflow = false;
+      let progress = startActivity?.('response');
+      let updateProgress: ReturnType<typeof streamProgress> | undefined;
       const unsubscribe = session.subscribe(event => {
+        if (options.signal?.aborted) {
+          // Account for an interrupted call without routing it or updating progress.
+          if (event.type === 'message_end' && event.message.role === 'assistant' && event.message.stopReason === 'aborted') {
+            meter.record(model, event.message, options.maxTokens);
+          }
+          return;
+        }
+        if (event.type === 'message_start' && event.message.role === 'assistant' && progress) {
+          updateProgress = streamProgress(progress);
+        }
+        if (event.type === 'message_update' && !compacting) {
+          const update = event.assistantMessageEvent;
+          if ('delta' in update) updateProgress?.(update);
+        }
         if (event.type === 'agent_end' && routing && channel === 'public' && last && last !== routed &&
             routable(last)) {
           const final = manager.getBranch().reverse().find(entry => entry.type === 'message' && entry.message.role === 'assistant');
@@ -225,20 +284,44 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
             usage: { ...usage, output: 0, totalTokens: usage.input + usage.cacheRead + usage.cacheWrite } });
           session.agent.state.messages = manager.buildSessionContext().messages;
           routed = last;
+          // Pi checks the threshold after agent_end, before prompt() settles.
+          // Only the public router can schedule a separate summary.
+          if (deferCompaction && session.autoCompactionEnabled) {
+            const tokens = calculateContextTokens(usage) || session.getContextUsage()?.tokens || 0;
+            thresholdDue = shouldCompact(tokens, model.contextWindow, session.settingsManager.getCompactionSettings(model));
+            session.setAutoCompactionEnabled(false);
+            suspended = true;
+          }
         }
-        if (event.type === 'compaction_start') compacting = true;
+        if (event.type === 'compaction_start' && !compacting) {
+          // Stop before Pi can issue its own retry. Restore the checkpoint in
+          // finally so the interrupted user message is not summarized and resent.
+          if (channel === 'public' && deferCompaction && event.reason === 'overflow' && last?.stopReason === 'error') {
+            overflow = true;
+            session.abortCompaction();
+            return;
+          }
+          compacting = true;
+          if (!options.signal?.aborted) progress = startActivity?.('compaction');
+        }
         if (event.type === 'compaction_end') {
           compacting = false;
           if (event.result?.usage) meter.compaction?.(model, event.result.usage);
-          if (event.reason === 'overflow' && event.result && event.willRetry && !event.aborted) continuation = true;
+          const retry = event.reason === 'overflow' && event.result && event.willRetry && !event.aborted;
+          if (retry) continuation = true;
+          // A threshold check before the first model call also suspends the
+          // response timer. Resume it before observing the next stream.
+          if (retry || (!last && !event.aborted)) progress = startActivity?.('response');
         }
         if (event.type === 'tool_execution_end' && last && !event.isError &&
             (event.toolName === 'read' || event.toolName === 'shared_results') && singleCall(last) === event.toolName) {
           continuation = true;
+          progress?.('tool');
           session.setActiveToolsByName(tools.map(t => t.name).filter(allowed));
         }
         if (event.type !== 'message_end' || event.message.role !== 'assistant') return;
         last = event.message;
+        if (last.stopReason !== 'error' && last.stopReason !== 'aborted') progress?.('result');
         meter.record(model, last, options.maxTokens);
       });
       options.signal?.addEventListener('abort', abort, { once: true });
@@ -249,7 +332,20 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
           valid();
           // Pi runs summaries through the same stream. Keep its own ID, no-cache policy,
           // token budget and signal. A summary never authorizes a normal continuation.
-          if (compacting) return stream(selected, context, settings);
+          if (compacting) {
+            const summary = stream(selected, context, settings);
+            const advance = progress;
+            if (!advance) return summary;
+            // Pi requests only result() for summaries. Drain the otherwise unused
+            // delta queue without reading, retaining or logging the summary text.
+            const update = streamProgress(advance);
+            return Promise.resolve(summary).then(async events => {
+              for await (const event of events) {
+                if ('delta' in event) update(event);
+              }
+              return events;
+            });
+          }
           if (last && !continuation) throw Error('Unexpected continuation');
           continuation = false;
           // Add a request-only history row. Never persist it in Pi, summarize it
@@ -280,9 +376,12 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
           if (input) (binding.facts ??= new Map()).set(input.id, publicRecall.facts);
         }
         failed = !accepted;
+        if (overflow) deferCompaction?.('overflow');
+        else if (accepted && thresholdDue) deferCompaction?.('threshold');
         return last;
       } finally {
         options.signal?.removeEventListener('abort', abort);
+        if (suspended) session.setAutoCompactionEnabled(true);
         binding.execute = undefined;
         unsubscribe();
         session.agent.streamFunction = stream;
@@ -295,6 +394,8 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
           if (checkpoint === null) manager.resetLeaf();
           else manager.branch(checkpoint);
         }
+        releasing.delete(session);
+        released?.();
         if (owned?.session !== session) session.dispose();
       }
     },

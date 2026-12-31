@@ -89,6 +89,47 @@ test('new rooms, self messages and duplicate operator sends cannot reset the six
   assert.equal(order.length, 18);
 });
 
+test('completed proposals retain their disposition, unlike input denial', async t => {
+  const { host, scheduler, main } = setup(t, { A: turn => turn.messages.at(-1).text });
+  await scheduler.resume();
+  for (const text of ['publication denied', 'discarded', 'held', 'denied']) await scheduler.send(text, main, text);
+  assert.deepEqual(host.runs.history().map(({ status, reason }) => [status, reason]), [
+    ['completed', 'denied'], ['completed', 'discarded'], ['completed', 'held'], ['silent', 'denied'],
+  ]);
+});
+
+test('progress refreshes only the active operation of the current participant', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const live = new Set(), turns = new Map();
+  const stall = turn => { turns.set(turn.actor, turn); return new Promise(() => {}); };
+  const { scheduler, main, operator } = setup(t, { A: stall, B: stall }, { preferences: {
+    live, parallel: () => true, runs: () => 2, listOrder: () => true,
+    timeoutMs: () => 10000, compactionTimeoutMs: () => 20000,
+  } });
+  live.add(operator.send('input', main, 'question'));
+  const work = scheduler.resume();
+  await new Promise(resolve => setImmediate(resolve));
+  const a = turns.get('A'), b = turns.get('B');
+  const response = a.startActivity('response');
+  t.mock.timers.tick(9000);
+  response();
+  t.mock.timers.tick(2000);
+  assert.equal(a.signal.aborted, false);
+  assert.equal(b.signal.reason.message, 'Turn timed out');
+  const summary = a.startActivity('compaction');
+  t.mock.timers.tick(19000);
+  summary();
+  t.mock.timers.tick(19000);
+  assert.equal(a.signal.aborted, false);
+  response(); // Obsolete response activity must not extend the summary deadline.
+  t.mock.timers.tick(1001);
+  assert.equal(a.signal.reason.message, 'Compaction timed out');
+  await work;
+  summary();
+  assert.throws(() => a.send(main, 'late'));
+});
+
 test('failure, action limit and timeout release the next turn and revoke late writes', async t => {
   let late;
   const { scheduler, main, host, operator } = setup(t, {

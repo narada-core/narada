@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
+import { readiness } from './readiness-client.js';
 import { loadSnippets } from "./snippet-store.js";
 import { pickSnippet } from "./snippet-picker.js";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -140,9 +141,15 @@ export default function (
 		catch (error) { ctx.ui.notify(`Context trigger ran, but progress could not be saved; will retry: ${String(error)}`, "error"); }
 	};
 	pi.on("agent_end", ({ messages }) => { if (delivery) endedMessages = messages; });
-	pi.on("session_shutdown", () => { abandon(); release(consumed); });
+	const gate = readiness(pi, 'Context follow-up');
+	let wake: NodeJS.Timeout | undefined;
+	function cancelWait() {
+		clearTimeout(wake); wake = undefined; gate.cancel();
+	}
+	pi.on('session_tree', cancelWait);
+	pi.on("session_shutdown", () => { cancelWait(); abandon(); release(consumed); });
 	pi.on("session_start", (_, ctx) => {
-		abandon();
+		cancelWait(); abandon();
 		paused = false;
 		endedMessages = [];
 		progressDirty = false;
@@ -214,8 +221,26 @@ export default function (
 			for (const key of warnedLinks) if (!blocked.has(key)) warnedLinks.delete(key);
 			if (due.length) {
 				const token = randomUUID();
+				const cancel = gate.reserve(ctx);
+				if (!cancel) {
+					// Do not keep a database lock while waiting. Check the current
+					// context and the current trigger settings again before sending.
+					release(claims);
+					if (!wake) {
+						wake = setTimeout(function retry() {
+							if (!gate.ready(ctx)) { wake = setTimeout(retry, 250); wake.unref(); return; }
+							wake = undefined;
+							if (manual || allowAutomaticDispatch()) evaluate(ctx, manual);
+							if (!delivery && !wake) pi.events?.emit('narada:threshold-released', ctx);
+						}, 250);
+						wake.unref();
+					}
+					return;
+				}
+				cancelWait();
 				delivery = { token, claims, advanced };
-				pi.sendMessage({ customType: deliveryType, content: due.join("\n\n"), display: true, details: { token } }, { triggerTurn: true, deliverAs: "followUp" });
+				try { pi.sendMessage({ customType: deliveryType, content: due.join("\n\n"), display: true, details: { token } }, { triggerTurn: true, deliverAs: "followUp" }); }
+				catch (error) { cancel(); throw error; }
 				if (manual) ctx.ui.notify(`At ${usage.toFixed(2)}%: requested ${due.length} trigger(s).`, "info");
 			} else if (manual) ctx.ui.notify(`At ${usage.toFixed(2)}%: no trigger due. ${[...triggers].map(([name, t]) => {
 				const step = steps.get(triggerId(name, t)) ?? 1;
@@ -235,6 +260,7 @@ export default function (
 		const messages = endedMessages;
 		endedMessages = [];
 		if ("aborted" in event && event.aborted === true) {
+			cancelWait();
 			if (delivery) pause(ctx, "Follow-up aborted.");
 			return;
 		}
@@ -254,7 +280,7 @@ export default function (
 	pi.events?.on("narada:repeat-cycle-settled", (data: unknown) => {
 		const request = data as { event: object; ctx: ExtensionContext; reply: (status: "wait" | "paused" | "ready") => void };
 		settle(request.event, request.ctx);
-		request.reply(delivery ? "wait" : paused ? "paused" : "ready");
+		request.reply(delivery || wake ? "wait" : paused ? "paused" : "ready");
 	});
 	pi.registerCommand("on-context-threshold", {
 		description: "Open the context trigger list. Use help for direct commands.",

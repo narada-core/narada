@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 
 export type PromptRef = { plan: string; step: number };
 export type OperationName = 'response' | 'compaction' | 'private' | 'delivery' | 'exchange' | 'publication';
-export type Outcome = 'started' | 'replied' | 'silent' | 'failed' | 'timeout' | 'cancelled' | 'complete' | 'blocked' | 'held' | 'discarded' | 'deferred' | 'paused' | 'resumed' | 'reset';
+export type Outcome = 'local-queue' | 'started' | 'replied' | 'silent' | 'failed' | 'timeout' | 'cancelled' | 'complete' | 'blocked' | 'held' | 'discarded' | 'deferred' | 'paused' | 'resumed' | 'reset';
 export type Cause = 'stream' | 'tool' | 'result';
 export type Label = 'Blocking' | 'Background';
 type Row = [string, number, number, string, OperationName, number, Outcome, Cause | CompactionFailure | null, number, string | null, number | null, Label];

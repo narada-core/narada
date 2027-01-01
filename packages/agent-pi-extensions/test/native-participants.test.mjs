@@ -13,7 +13,7 @@ import { readiness } from '../extensions/readiness-client.ts';
 import registerIdle from '../extensions/idle-compaction.ts';
 import { trackSubmissions } from '../extensions/recent-slash-commands.ts';
 import registerAuto from '../extensions/auto-compact.ts';
-import { convertToLlm, createEventBus, serializeConversation, SessionManager } from '@earendil-works/pi-coding-agent';
+import { convertToLlm, createAgentSession, createEventBus, DefaultResourceLoader, serializeConversation, SessionManager } from '@earendil-works/pi-coding-agent';
 import { confirmOption, pickOption, pickModel, pickParticipant } from '../extensions/participant-picker.ts';
 import { observeTools, renderedExchange } from '../extensions/participant-rendered.ts';
 import { publicationPolicy } from '../communication/publication.ts';
@@ -134,6 +134,7 @@ function setup(t, reply, hooks = {}) {
     registerEntryRenderer: (type, render) => renderers.set(type, render),
     registerMessageRenderer: hooks.stock ? () => {} : undefined,
     sendUserMessage: (text, { onSubmission, ...options }) => {
+      if (hooks.forward) return hooks.forward('sendUserMessage', text, options);
       hooks.beforeSend?.(text);
       const submissionReceipt = Object.freeze({});
       onSubmission?.(submissionReceipt, undefined, hooks.withdraw && (() => hooks.withdraw(submissionReceipt)));
@@ -156,7 +157,10 @@ function setup(t, reply, hooks = {}) {
       if (name === 'dm') dm = args => spec.handler(args, ctx);
       else { assert.equal(name, 'participants'); command = args => spec.handler(args, ctx); }
     },
-    sendMessage: async (message, options) => { posts.push({ message, options }); },
+    sendMessage: (message, options) => {
+      if (hooks.forward) return hooks.forward('sendCustomMessage', message, options);
+      posts.push({ message, options });
+    },
   }, dir, hooks.createSessions ?? (() => ({ ...fakeSessions(ctx), reset: (actor, scope = 'all') => hooks.reset?.(actor, scope) })));
   let compactionCommand;
   const registerCompaction = hooks.auto ? registerAuto : registerIdle;
@@ -1726,6 +1730,125 @@ for (const end of ['disconnect', 'session_tree', 'session_shutdown', 'cancel com
     assert.equal(h.posts.length, 1, 'no second drain from the local buffer');
   });
 }
+
+test('a late publication waits for idle and cannot cross a second compaction or queue replacement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = setup(t, () => 'late post');
+  await h.command('connect local/one');
+  h.ctx.isIdle = () => false;
+  await h.fire('session_before_compact', { preparation: {} });
+  await h.fire('session_compact', { reason: 'manual' });
+  await settle();
+  await h.submit('start');
+  t.mock.timers.tick(500);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.posts.length, 0);
+  await h.fire('session_before_compact', { preparation: {} });
+  h.ctx.isIdle = () => true;
+  t.mock.timers.tick(500);
+  assert.equal(h.posts.length, 0);
+  h.ctx.isIdle = () => false;
+  await h.fire('session_compact_failed', { aborted: true });
+  await settle();
+  await h.fire('session_tree');
+  h.ctx.isIdle = () => true;
+  t.mock.timers.tick(500);
+  assert.equal(h.posts.length, 0);
+});
+
+for (const stock of [true, false]) test(`Pi waits for the last compaction listener before draining (stock ${stock})`, { timeout: 20000 }, async t => {
+  const started = Promise.withResolvers(), reply = Promise.withResolvers();
+  const before = Promise.withResolvers(), queued = Promise.withResolvers();
+  const retry = Promise.withResolvers(), release = Promise.withResolvers(), sent = Promise.withResolvers();
+  let listenerBlocked = false, busyChecks = 0;
+  async function wait(label, promise) {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error(`Timed out waiting for ${label}`)), 3000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+  let session, attempts = 0, requests = 0;
+  const h = setup(t, () => { started.resolve(); return reply.promise; }, { stock, persistent: true, forward(method, message, options) {
+    attempts++;
+    const compacting = session.isCompacting;
+    // Observe the SDK promise without making the extension's void send await it.
+    session[method](message, options).then(() => sent.resolve({ method, compacting }), error => sent.resolve({ error }));
+  } });
+  await h.command('connect local/one');
+  const options = { cwd: h.dir, agentDir: h.dir };
+  const local = { api: 'openai-completions', apiKey: 'fake', baseUrl: 'http://127.0.0.1:1', models: [{ id: 'test' }] };
+  writeFileSync(join(h.dir, 'models.json'), JSON.stringify({ providers: { local } }));
+  writeFileSync(join(h.dir, 'settings.json'), JSON.stringify({ defaultProvider: 'local', defaultModel: 'test',
+    compaction: { keepRecentTokens: 100 }, retry: { enabled: false } }));
+  const resourceLoader = new DefaultResourceLoader({ ...options, noExtensions: true, extensionFactories: [pi => {
+    pi.on('session_before_compact', async (event, ctx) => {
+      h.ctx.isIdle = () => {
+        const idle = ctx.isIdle();
+        if (listenerBlocked && !idle && ++busyChecks === 2) retry.resolve();
+        return idle;
+      };
+      await h.fire('session_before_compact', event);
+      before.resolve();
+      await queued.promise;
+      return { compaction: { summary: 'synthetic summary', tokensBefore: 3000, firstKeptEntryId: event.preparation.firstKeptEntryId } };
+    });
+    pi.on('session_compact', event => h.fire('session_compact', event));
+  }, pi => {
+    pi.on('session_compact', async () => {
+      listenerBlocked = true;
+      await release.promise;
+      listenerBlocked = false;
+    });
+  }] });
+  await resourceLoader.reload();
+  const sessionManager = SessionManager.inMemory(h.dir);
+  for (let i = 0; i < 5; i++) sessionManager.appendMessage({ role: 'user', content: 'sample '.repeat(500), timestamp: Date.now() });
+  ({ session } = await createAgentSession({ ...options, resourceLoader, sessionManager, noTools: 'all' }));
+  t.after(() => session.dispose());
+  session.agent.streamFunction = () => {
+    requests++;
+    const message = { role: 'assistant', provider: 'local', model: 'test', api: local.api, timestamp: Date.now(),
+      content: [{ type: 'text', text: 'done' }], stopReason: 'stop', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0,
+        totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    return { async *[Symbol.asyncIterator]() { yield { type: 'done', reason: 'stop', message }; }, result: async () => message };
+  };
+  // The only user input precedes compaction. Do not submit a wake-up prompt.
+  await h.submit('start');
+  await wait('participant request', started.promise);
+  const work = session.compact();
+  function waitDuringCompaction(label, event) {
+    return wait(label, Promise.race([event.promise, work.then(() => assert.fail(`compaction finished before ${label}`))]));
+  }
+  try {
+    await waitDuringCompaction('session_before_compact', before);
+    assert.equal(session.isCompacting, true);
+    reply.resolve('latch-probe-post');
+    const deadline = performance.now() + 3000;
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      await h.inspect('actor=A operation=publication');
+      if (/publication #1 local-queue\b/.test(h.notices.at(-1))) break;
+      assert.ok(performance.now() < deadline, 'missing local-queue event');
+    }
+    assert.equal(attempts, 0);
+    queued.resolve();
+    // Observe the initial check and a retry, not just two event-loop turns.
+    await waitDuringCompaction('second busy check while the last listener is blocked', retry);
+    assert.equal(session.isCompacting, true);
+    assert.equal(attempts, 0);
+    assert.equal(requests, 0);
+  } finally {
+    reply.resolve(silent()); queued.resolve(); release.resolve();
+    await wait('compaction completion', work);
+  }
+  assert.deepEqual(await wait('post delivery', sent.promise), { method: stock ? 'sendCustomMessage' : 'sendUserMessage', compacting: false });
+  await settle();
+  assert.equal(attempts, 1);
+  assert.equal(requests, 1);
+  assert.equal(sessionManager.getBranch().filter(entry => JSON.stringify(entry).includes('latch-probe-post')).length, 1);
+});
 
 test('a rejected queued publication cannot block the next item or change its mode', async t => {
   const h = setup(t, r => `post ${r.actor}`, { beforeSend(text) {

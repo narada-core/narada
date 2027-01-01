@@ -1638,7 +1638,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   let literal = held.extension();
   const owners = new WeakMap<Receipt, { current: () => boolean; author?: string; signal?: AbortSignal; bindDisplay?: BindDisplay; mainOnly?: boolean; delivered(): void }>();
   let compacting = false, nativeCompaction = false;
-  let drain: NodeJS.Immediate | undefined;
+  let cancelDrain: (() => void) | undefined;
   const deliveries = new Set<() => void>();
   function publication(author?: string) {
     const end = report('publication', author);
@@ -1684,13 +1684,15 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   }
   const submit: Submit = (text, current, author, signal, bindDisplay, mainOnly) => {
     if (!current()) return;
-    if (!nativeCompaction && (compacting || drain || held.size)) owners.set(literal.submit(text, 'steer'), { current, author, signal, bindDisplay, mainOnly, delivered: publication(author) });
-    else handoff(text, current, author, signal, bindDisplay, mainOnly);
+    if (!nativeCompaction && (compacting || cancelDrain || held.size)) {
+      owners.set(literal.submit(text, 'steer'), { current, author, signal, bindDisplay, mainOnly, delivered: publication(author) });
+      if (author) history?.record(author, 'publication', 1, 'local-queue', blocksPrompt('publication') ? 'Blocking' : 'Background');
+    } else handoff(text, current, author, signal, bindDisplay, mainOnly);
   };
   function replaceQueue() {
     nativeCompaction = compacting = false;
-    if (drain) clearImmediate(drain);
-    drain = undefined;
+    cancelDrain?.();
+    cancelDrain = undefined;
     for (const end of deliveries) end();
     held.close();
     held = submissionQueue();
@@ -1698,9 +1700,19 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   }
   function release(ctx: ExtensionContext) {
     if (!compacting) return;
-    nativeCompaction = compacting = false;
-    if (held.size && !drain) drain = setImmediate(() => {
-      drain = undefined;
+    compacting = false;
+    if (nativeCompaction) { nativeCompaction = false; return; }
+    // Pi clears manual compaction only after all session_compact listeners
+    // return. Keep new arrivals in the same queue until the host reports idle.
+    const first = setImmediate(tryDrain);
+    cancelDrain = () => clearImmediate(first);
+    function tryDrain() {
+      if (!ctx.isIdle()) {
+        const retry = setTimeout(tryDrain, 50).unref();
+        cancelDrain = () => clearTimeout(retry);
+        return;
+      }
+      cancelDrain = undefined;
       while (!compacting) {
         const batch = held.take();
         if (!batch) break;
@@ -1717,7 +1729,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
           ctx.ui.notify('Pi rejected a queued input. Check the conversation before you submit it again.', 'error');
         }
       }
-    });
+    }
   }
   pi.on('session_compact_failed', (_, ctx) => release(ctx));
   // Legacy custom envelopes predate native submission. Never parse user text
@@ -1742,8 +1754,10 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
   }
   pi.on('context', ({ messages }) => projectLegacy(messages) ? { messages } : undefined);
   pi.on('session_before_compact', ({ preparation }, ctx) => {
+    cancelDrain?.();
+    cancelDrain = undefined;
     compacting = true;
-    nativeCompaction = !held.size && !drain &&
+    nativeCompaction = !held.size &&
       'queueCompactionLiteral' in ctx.ui && typeof ctx.ui.queueCompactionLiteral === 'function';
     if (preparation.messagesToSummarize) projectLegacy(preparation.messagesToSummarize);
     if (preparation.turnPrefixMessages) projectLegacy(preparation.turnPrefixMessages);
@@ -2051,7 +2065,7 @@ export default function registerParticipants(pi: ExtensionAPI, dir = join(getAge
           set(callback: typeof handler) {
             handler = callback && ((raw: string) => {
               const text = raw.trim();
-              if ((!compacting && !drain) || !active?.current() || !text || text.startsWith('!')) return callback.call(editor, raw);
+              if ((!compacting && !cancelDrain) || !active?.current() || !text || text.startsWith('!')) return callback.call(editor, raw);
               if (text.startsWith('/')) {
                 const name = text.slice(1).split(/\s/, 1)[0];
                 // Local controls still belong to Pi. Prompt templates and skills

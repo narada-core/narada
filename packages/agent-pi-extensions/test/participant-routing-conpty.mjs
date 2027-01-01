@@ -1,5 +1,6 @@
 // Windows: node test/participant-routing-conpty.mjs <Pi dist/cli.js> <node-pty and @xterm/headless directory> [--participants]
 // --live <primary> <side> uses configured providers for a synthetic exchange.
+// --compaction-drain tests /compact with a local provider and a held participant reply.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -15,7 +16,8 @@ const idleOnly = process.argv[4] === '--idle-only';
 const idle = fileURLToPath(new URL('../extensions/idle-compaction.ts', import.meta.url));
 const paired = process.argv[4] === '--equivalence';
 const stockDisplay = process.argv[4] === '--stock-display';
-const production = live || paired || stockDisplay || process.argv[4] === '--participants';
+const drainProbe = process.argv[4] === '--compaction-drain';
+const production = live || paired || stockDisplay || drainProbe || process.argv[4] === '--participants';
 const pair = paired ? (await import('./participant-equivalence.mjs')).comparison() : undefined;
 const clock = fileURLToPath(new URL('./fixtures/participant-clock.cjs', import.meta.url));
 const [primary, side] = live ? process.argv.slice(5) : ['local/probe', 'local/first'];
@@ -30,6 +32,8 @@ const trace = join(root, 'inputs.jsonl');
 const traceInput = process.argv[4] === '--participants';
 const inputProbe = fileURLToPath(new URL('./fixtures/participant-input-trace.ts', import.meta.url));
 const requests = [];
+const replyGate = Promise.withResolvers(), summaryGate = Promise.withResolvers();
+const isSummary = r => r.model === 'probe' && JSON.stringify(r.messages).includes('structured context checkpoint summary');
 let holdReview = false, holdParticipants = false, sendHidden = false;
 const hiddenText = 'peer-only-marker-918';
 const reviewRequest = r => r.model === 'probe' && JSON.stringify(r.messages.at(-1).content).includes('Review this');
@@ -38,6 +42,8 @@ const server = createServer(async (req, res) => {
   for await (const chunk of req) body += chunk.toString();
   const request = JSON.parse(body);
   requests.push(request);
+  if (drainProbe && request.model === 'first') await replyGate.promise;
+  if (drainProbe && isSummary(request)) await summaryGate.promise;
   // Keep the selected provider call open until the test process exits.
   if ((holdReview && reviewRequest(request)) || (holdParticipants && request.model !== 'probe')) return;
   if (traceInput && request.model === 'probe' && JSON.stringify(request.messages.at(-1)).includes('fourth-native-input')) {
@@ -88,6 +94,47 @@ async function type(line, expected) {
     proc.write('\x1b[13u');
   } else proc.write(line + (paired ? '\x1b[13u' : '\r'));
   return waitFor(expected);
+}
+async function compactionDrain() {
+  const { DatabaseSync } = await import('node:sqlite');
+  // Give /compact a complete turn to summarize before connecting A.
+  await type('seed history for this terminal test', 'Native response received 1');
+  await type('retain this recent turn', 'Native response received 2');
+  await type(`/participants connect ${side}`, 'Connect side participants to native Pi?');
+  await type('', 'Name for A (');
+  await type('', 'Connected to Main');
+  await type('@A Publish the test marker', () => requests.some(r => r.model === 'first'));
+  await type('/compact', () => requests.some(isSummary));
+  // No more terminal input. Hold the summary until A's publication is queued.
+  console.log('Summary requested; releasing A');
+  replyGate.resolve();
+  const folder = join(agent, 'sessions');
+  const sessions = (await readdir(folder)).filter(name => name.endsWith('.jsonl'));
+  assert.equal(sessions.length, 1);
+  const entries = async () => (await readFile(join(folder, sessions[0]), 'utf8')).trim().split('\n').map(JSON.parse);
+  const files = (await readdir(agent, { recursive: true })).filter(name => name.endsWith('.diagnostics.sqlite'));
+  assert.equal(files.length, 1);
+  const db = new DatabaseSync(join(agent, files[0]), { readOnly: true });
+  try {
+    const queued = db.prepare("SELECT count(*) AS n FROM history WHERE actor='A' AND operation='publication' AND event='local-queue'");
+    await waitFor(() => queued.get().n === 1);
+  } finally { db.close(); }
+  const posts = rows => rows.filter(e => e.customType === 'narada:participant-post-v2');
+  assert.equal(posts(await entries()).length, 0);
+  const main = () => requests.filter(r => r.model === 'probe' && !isSummary(r));
+  assert.equal(main().length, 2);
+  console.log('A in local-queue; releasing summary');
+  summaryGate.resolve();
+  await waitFor(() => main().length > 2);
+  await waitFor(`Native response received ${requests.filter(r => r.model === 'probe').length}`);
+  await sleep(500);
+  const rows = await entries();
+  assert.equal(rows.filter(e => e.type === 'compaction').length, 1);
+  assert.deepEqual(posts(rows).map(e => [e.details.actor, e.content]), [['A', 'Side contribution 1']]);
+  assert.ok(rows.indexOf(posts(rows)[0]) > rows.findIndex(e => e.type === 'compaction'));
+  assert.equal(main().length, 3);
+  assert.match(JSON.stringify(main().at(-1).messages.at(-1)), /Side contribution 1/);
+  console.log('PASS: /compact saved one queued A post and triggered one Main request without further input');
 }
 async function idleMenu() {
   await type('/idle-compaction', '→ Compact after inactivity: Off');
@@ -458,7 +505,7 @@ async function routingProbe() {
   assert.doesNotMatch(JSON.stringify(requests[0]), /shared-first|private-second|solo-third|shared-last/);
   console.log('PASS: isolated routing fixture');
 }
-try {
+probe: try {
   await mkdir(agent);
   if (production && !live) {
     await mkdir(join(root, 'samples'));
@@ -468,7 +515,7 @@ try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const local = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local', models: [{ id: 'probe', contextWindow: 128000 }, { id: 'first' }, ...(stockDisplay ? [{ id: 'second' }, { id: 'third' }] : paired ? [{ id: 'second' }] : [])] };
   await writeFile(join(agent, 'models.json'), JSON.stringify({ providers: { local } }));
-  await writeFile(join(agent, 'settings.json'), JSON.stringify({ radiusIntroShown: true, quietStartup: true, ...(paired && { compaction: { keepRecentTokens: 1 } }) }));
+  await writeFile(join(agent, 'settings.json'), JSON.stringify({ radiusIntroShown: true, quietStartup: true, ...((paired || drainProbe) && { compaction: { keepRecentTokens: 1 } }) }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(systemroot|windir|comspec|path|pathext|temp|tmp|userprofile|appdata|localappdata)$/i.test(k)));
   const extensions = [idleOnly ? idle : fixture, ...(traceInput ? [inputProbe] : [])];
   if (production && !live) {
@@ -493,6 +540,10 @@ try {
   start();
   term.onData(data => { if (!exited) proc.write(data); });
   await waitFor(primary.split('/').at(-1));
+  if (drainProbe) {
+    await compactionDrain();
+    break probe;
+  }
   if (paired) {
     await pair.run({ agent, root, type, waitFor, requests, send: s => proc.write(s.replace(/\r$/, '\x1b[13u')),
       start,

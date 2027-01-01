@@ -36,7 +36,7 @@ These decisions apply to automatic participant compaction after a valid final re
 
 ## Agreed changes: common conversation readiness (Stage 3)
 
-- **3 — One readiness rule:** All automated prompt sources must use the same conversation readiness check before submitting the next prompt. `/repeat-cycle` owns the plan, submission and checkpoints. `/participants` owns participant scheduling, automatic exchanges, retries and compaction. It must handle a repeat prompt as it handles an equivalent operator prompt. Neither extension reads or changes the other's internal counters. Background compaction and independent response retries do not block readiness (1, 2b).
+- **3 — One readiness rule:** All automated prompt sources must use the same conversation readiness check before submitting the next prompt. `/repeat-cycle` owns the plan, submission and checkpoints. `/participants` owns participant scheduling, automatic exchanges, retries and compaction. It admits each scheduled repeat step independently of earlier Main-only reservations (5). Neither extension reads or changes the other's internal counters. Background compaction and independent response retries do not block readiness (1, 2b).
 - **3a — Ready for the next automated prompt:** All six conditions must hold at the same time: Main is idle; Main has no pending inputs; no participant is generating an initial public response; no automatic exchange is pending; Main is not compacting; no publication awaits delivery to Main.
 - **Nonblocking activities:** Participant compaction, background response retries, drafts awaiting operator approval, paused participants and private participant conversations do not prevent readiness. If a background retry produces a publication for Main, that publication blocks readiness until delivery. Any resulting pending Main input or active Main turn then blocks readiness under the same rule.
 
@@ -68,7 +68,9 @@ These decisions apply to automatic participant compaction after a valid final re
 
 ## Agreed changes: exchange limits (Stage 4)
 
-- **5 — Preserve existing limits:** Keep the existing automatic round limit (`followUps`), participant turns per round (`runs`) and trigger rules. Apply the same admission, charging and reset rules to equivalent operator and repeat prompts. Remove exceptions based only on repeat origin. Do not add a Main response cap or a conversation duration limit. Verify that equivalent inputs produce the same round charges and Main-only reservations in both modes.
+- **5 — Repeat-step admission:** Each scheduled repeat step starts a new exchange, including a direct request. In both modes, charge its initial round normally. Keep `followUps`, `runs`, trigger rules and ordinary operator-input reservations. Do not add a Main response cap or a conversation duration limit.
+
+- **5a — Repeat-step inputs:** In sequential mode, include permitted posts from earlier speakers in the current request of each later speaker. Do not start a separate call for a post or present it again when Main receives it. A new Main reply can start a continuation within the limit. Parallel requests keep the original step snapshot.
 
 - **6 — Individual eligibility for additional rounds:** Check each participant's own `trigger` setting before scheduling that participant in an additional automatic round. An enabled participant cannot enable another participant. Keep initial-round eligibility unchanged. This revises only the group trigger behavior in decision 5. The shared round limit and all other eligibility checks still apply to operator and repeat prompts alike.
 
@@ -369,7 +371,7 @@ Verification: 356 tests in ten suites passed on each of Pi 1.10.0 and unmodified
 
 ### Stage 4 results — admission and routing
 
-These results supersede the baseline descriptions of group triggers and repeat resets. Repeat prompts use the same round charges, Main-only reservations and admission checks as operator prompts. Additional rounds check each participant’s auto-reply setting. A direct Main address permits one exception. The same address recognition function handles operator, repeat, Main and peer text. A structured publication recipient takes priority over text. Cycle plans can store the intended recipient identity for each direct prompt. The router does not submit a direct prompt to Main.
+These historical results describe the previous shared admission rule. Decisions 5 and 5a above supersede that rule for scheduled repeat steps. Additional rounds check each participant’s auto-reply setting. A direct Main address permits one exception. The same address recognition function handles operator, repeat, Main and peer text. A structured publication recipient takes priority over text. Cycle plans can store the intended recipient identity for each direct prompt. The router does not submit a direct prompt to Main.
 
 The conversation settings are `peerAddress` (on), `peerBlocking` (off), `peerVisibility` (hidden) and `audience` (Main and peers). Participant settings override the defaults. The router checks recipient restrictions and uses the more restrictive visibility before Main delivery. Hidden peer messages use an operator notice, not a Pi message. A peer request occupies only the recipient. Later eligible inputs for a busy recipient wait for that recipient. A different participant can proceed.
 

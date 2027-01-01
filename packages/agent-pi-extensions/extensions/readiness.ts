@@ -68,7 +68,9 @@ export default function register(pi: ExtensionAPI) {
   pi.events.on('narada:activity-end', data => { operations.delete(data as Operation); display(); });
   pi.events.on('narada:wait-end', data => { waits.delete(data as string); display(); });
   pi.events.on('narada:readiness', data => {
-    const { source, reserve, reply } = data as Check;
+    const check = data as Check;
+    const { source, reserve } = check;
+    const reply = check.claim?.() ?? check.reply;
     if (!ctx) return reply(false);
     reconcile();
     if (records().some(r => r.blocks)) {

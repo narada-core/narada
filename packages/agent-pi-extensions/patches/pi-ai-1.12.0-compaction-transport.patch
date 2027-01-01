@@ -1,0 +1,218 @@
+--- a/dist/api/openai-codex-responses.js
++++ b/dist/api/openai-codex-responses.js
+@@ -147,8 +147,39 @@
+ // ============================================================================
+ // Main Stream Function
+ // ============================================================================
++// Narada: optional per-request observer. Never pass an error or payload to it.
++const transportTrace = Symbol.for("narada.compaction.transport.v1");
++const timerSources = new WeakMap();
++function timerError(source, message) {
++    const error = new Error(message);
++    timerSources.set(error, source);
++    return error;
++}
++function transportCause(error) {
++    for (let e = error, depth = 0; e && depth < 8; depth++, e = e.cause) {
++        const timer = timerSources.get(e);
++        if (timer) return timer;
++        if (e.code === "UND_ERR_HEADERS_TIMEOUT") return "undici_headers_timeout";
++        if (e.code === "UND_ERR_BODY_TIMEOUT") return "undici_body_timeout";
++        if (e.code === "UND_ERR_CONNECT_TIMEOUT") return "undici_connect_timeout";
++        if (e.code === "ETIMEDOUT") return "socket_timeout";
++        if (e instanceof CodexApiError) return /timed? ?out|timeout/i.test(e.message) ? "api_timeout_text" : "api_error";
++    }
++    return /timed? ?out|timeout/i.test(error?.message ?? "") ? "timeout_text" : "other";
++}
+ export const stream = (model, context, options) => {
+     const stream = new AssistantMessageEventStream();
++    const trace = (phase, error, received, mapped) => {
++        try {
++            const snapshot = received && {
++                parsed: received.count,
++                mapped,
++                lastMessageAgoMs: received.last === undefined ? null : Math.floor(performance.now() - received.last),
++            };
++            options?.[transportTrace]?.(phase, error === undefined ? "none" : transportCause(error), snapshot);
++        }
++        catch { /* Diagnostics must not affect transport decisions. */ }
++    };
+     const normalizedContext = resolveTranscript(context, model.compat?.supportsMidConvoSystemMessages);
+     (async () => {
+         const configurationUpdateEffort = getConfigurationUpdateEffort(model, options);
+@@ -204,18 +235,23 @@
+                 let retriedMissingWebSocketContinuation = false;
+                 while (true) {
+                     websocketStarted = false;
++                    // A retry can open a new socket. Do not carry over the previous wait.
++                    const received = options?.[transportTrace] ? { count: 0, last: undefined } : undefined;
++                    trace("ws_attempt");
+                     try {
+                         await processWebSocketStream(resolveCodexWebSocketUrl(model.baseUrl), body, websocketHeaders, output, stream, model, () => {
+                             websocketStarted = true;
++                            trace("ws_mapped");
+                             if (!startEmitted) {
+                                 startEmitted = true;
+                                 stream.push({ type: "start", partial: output });
+                             }
+-                        }, httpTimeoutMs, websocketConnectTimeoutMs, cacheSessionId, accountId, grammarToolInputProperties, options);
++                        }, httpTimeoutMs, websocketConnectTimeoutMs, cacheSessionId, accountId, grammarToolInputProperties, options, received);
+                         if (options?.signal?.aborted) {
+                             throw new Error("Request was aborted");
+                         }
+                         assertSuccessfulOutput(output);
++                        trace("ws_done");
+                         stream.push({
+                             type: "done",
+                             reason: output.stopReason,
+@@ -225,14 +261,17 @@
+                         return;
+                     }
+                     catch (error) {
++                        trace("ws_error", error, received, websocketStarted);
+                         const aborted = options?.signal?.aborted;
+                         const connectionLimitBeforeStart = !websocketStarted && isWebSocketConnectionLimitReachedError(error);
+                         const previousResponseNotFound = isPreviousResponseNotFoundError(error);
+                         if (!aborted && previousResponseNotFound && !retriedMissingWebSocketContinuation) {
++                            trace("ws_retry", error);
+                             retriedMissingWebSocketContinuation = true;
+                             continue;
+                         }
+                         if (!aborted && connectionLimitBeforeStart && !retriedWebSocketConnectionLimit) {
++                            trace("ws_retry", error);
+                             retriedWebSocketConnectionLimit = true;
+                             continue;
+                         }
+@@ -250,6 +289,7 @@
+                         if (websocketStarted) {
+                             throw error;
+                         }
++                        trace("ws_fallback", error);
+                         recordWebSocketSseFallback(cacheSessionId);
+                         break;
+                     }
+@@ -272,6 +312,7 @@
+                     throw new Error("Request was aborted");
+                 }
+                 try {
++                    trace("sse_attempt");
+                     const headerTimeoutSignal = httpTimeoutMs !== undefined && httpTimeoutMs > 0 ? AbortSignal.timeout(httpTimeoutMs) : undefined;
+                     const combinedSignal = combineAbortSignals([options?.signal, headerTimeoutSignal]);
+                     try {
+@@ -284,19 +325,22 @@
+                     }
+                     catch (error) {
+                         if (headerTimeoutSignal?.aborted && !options?.signal?.aborted) {
+-                            throw new Error(`Codex SSE response headers timed out after ${httpTimeoutMs}ms`);
++                            trace("sse_header_abort", error);
++                            throw timerError("sse_headers_timeout", `Codex SSE response headers timed out after ${httpTimeoutMs}ms`);
+                         }
+                         throw error;
+                     }
+                     finally {
+                         combinedSignal.cleanup();
+                     }
++                    trace("sse_headers");
+                     await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+                     if (response.ok) {
+                         break;
+                     }
+                     const errorText = await response.text();
+                     if (attempt < maxRetries && isRetryableError(response.status, errorText)) {
++                        trace("sse_status_retry");
+                         const retryAfterDelayMs = getRetryAfterDelayMs(response.headers);
+                         const delayMs = retryAfterDelayMs === undefined
+                             ? BASE_DELAY_MS * 2 ** attempt
+@@ -313,6 +357,7 @@
+                     throw new Error(info.friendlyMessage || info.message);
+                 }
+                 catch (error) {
++                    trace("sse_error", error);
+                     if (error instanceof Error) {
+                         if (error.name === "AbortError" || error.message === "Request was aborted") {
+                             throw new Error("Request was aborted");
+@@ -323,6 +368,7 @@
+                     if (attempt < maxRetries &&
+                         !(lastError instanceof RetryDelayExceededError) &&
+                         !lastError.message.includes("usage limit")) {
++                        trace("sse_retry", error);
+                         const delayMs = BASE_DELAY_MS * 2 ** attempt;
+                         await sleep(delayMs, options?.signal);
+                         continue;
+@@ -345,10 +391,12 @@
+                 throw new Error("Request was aborted");
+             }
+             assertSuccessfulOutput(output);
++            trace("sse_done");
+             stream.push({ type: "done", reason: output.stopReason, message: output });
+             stream.end();
+         }
+         catch (error) {
++            trace(options?.signal?.aborted ? "aborted" : "terminal_error", error);
+             output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+             output.errorMessage = formatProviderError(normalizeProviderError(error));
+             stream.push({ type: "error", reason: output.stopReason, error: output });
+@@ -364,6 +412,7 @@
+     }
+     const base = {
+         ...buildBaseOptions(model, context, options, apiKey),
++        [transportTrace]: options?.[transportTrace],
+         toolChoice: options?.toolChoice,
+     };
+     const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : "off";
+@@ -859,7 +908,7 @@
+         signal?.addEventListener("abort", onAbort);
+         if (connectTimeoutMs > 0) {
+             timeout = setTimeout(() => {
+-                fail(new Error(`WebSocket connect timeout after ${connectTimeoutMs}ms`), "connect_timeout");
++                fail(timerError("ws_connect_timeout", `WebSocket connect timeout after ${connectTimeoutMs}ms`), "connect_timeout");
+             }, connectTimeoutMs);
+         }
+         if (signal?.aborted) {
+@@ -1010,7 +1059,7 @@
+     }
+     return null;
+ }
+-async function* parseWebSocket(socket, signal, idleTimeoutMs) {
++async function* parseWebSocket(socket, signal, idleTimeoutMs, received) {
+     const queue = [];
+     let pending = null;
+     let done = false;
+@@ -1039,6 +1088,10 @@
+                     done = true;
+                 }
+                 queue.push(parsed);
++                if (received) {
++                    received.last = performance.now();
++                    received.count++;
++                }
+                 wake();
+             }
+             catch (cause) {
+@@ -1093,7 +1146,7 @@
+                 pending = resolve;
+                 if (idleTimeoutMs !== undefined && idleTimeoutMs > 0) {
+                     timeout = setTimeout(() => {
+-                        const error = new Error(`WebSocket idle timeout after ${idleTimeoutMs}ms`);
++                        const error = timerError("ws_idle_timeout", `WebSocket idle timeout after ${idleTimeoutMs}ms`);
+                         failed = error;
+                         done = true;
+                         pending = null;
+@@ -1174,7 +1227,7 @@
+         yield event;
+     }
+ }
+-async function processWebSocketStream(url, body, headers, output, stream, model, onStart, idleTimeoutMs, websocketConnectTimeoutMs, cacheSessionId, accountId, grammarToolInputProperties, options) {
++async function processWebSocketStream(url, body, headers, output, stream, model, onStart, idleTimeoutMs, websocketConnectTimeoutMs, cacheSessionId, accountId, grammarToolInputProperties, options, received) {
+     const { socket, entry, reused, release } = await acquireWebSocket(url, headers, cacheSessionId, accountId, options?.signal, websocketConnectTimeoutMs, options?.env);
+     let keepConnection = true;
+     const useCachedContext = options?.transport === "websocket-cached" || options?.transport === "auto";
+@@ -1207,7 +1260,7 @@
+     }
+     try {
+         socket.send(JSON.stringify({ type: "response.create", ...requestBody }));
+-        await processResponsesStream(startWebSocketOutputOnFirstEvent(mapCodexEvents(parseWebSocket(socket, options?.signal, idleTimeoutMs), output, model, options?.onProviderStreamEvent), onStart), output, stream, model, {
++        await processResponsesStream(startWebSocketOutputOnFirstEvent(mapCodexEvents(parseWebSocket(socket, options?.signal, idleTimeoutMs, received), output, model, options?.onProviderStreamEvent), onStart), output, stream, model, {
+             serviceTier: options?.serviceTier,
+             grammarToolInputProperties,
+             resolveServiceTier: resolveCodexServiceTier,

@@ -16,6 +16,7 @@ function createHarness(events = { on() {}, off() {}, emit() {} }, library) {
   const notifications = [];
   const pi = {
     events,
+    getCommands: () => [...commands.keys()].map(name => ({ name })),
     on(name, handler) { handlers.set(name, handler); },
     appendEntry(type, data) { entries.push({ type, data }); },
     sendUserMessage(message) { sent.push(message); },

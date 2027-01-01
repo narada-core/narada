@@ -2,33 +2,49 @@ import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { RunProgress } from '../communication/scheduler.js';
 import type { CallDiagnostic } from './participant-usage.js';
 
+// Keep the same word width at second, minute and hour boundaries. Space
+// padding alone can change where the terminal wraps a line.
+export function widgetClock(seconds: number) {
+  const n = Math.max(0, seconds);
+  return [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60]
+    .map(value => String(value).padStart(2, '0')).join(':');
+}
+
 const key = 'narada:participant-round';
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const outcomes = { completed: 'replied', failed: 'failed', abandoned: 'cancelled', silent: 'silent', 'timed out': 'timed out', 'compaction timed out': 'compaction timed out' };
 const reasons = { declined: 'silent', empty: 'silent', held: 'draft pending', denied: 'blocked', discarded: 'discarded' };
 
+export type PanelVisibility = () => 'all' | 'activity' | 'hidden';
+
 // UI only. A late Main settlement must not overwrite a newer round.
-export function participantProgress(ctx: ExtensionContext, current: () => boolean, display: (actor: string) => string, persistent = () => true) {
+export function participantProgress(ctx: ExtensionContext, current: () => boolean, display: (actor: string) => string, visibility: PanelVisibility = () => 'all') {
   const { ui } = ctx;
   const lines = new Map<number, { text: string; running: boolean }>();
-  let latest = 0;
+  let latest = 0, shown = false;
   function paint() {
     if (!ctx.hasUI || !current()) return;
     // A slow participant can have many queued turns. Show older rounds only
     // while a request is running, not one terminal line per queued turn.
-    const visible = [...lines].filter(([id, line]) => id === latest || line.running).map(([, line]) => line.text);
-    try { ui.setWidget?.(key, visible.length ? visible : undefined, { placement: 'aboveEditor' }); }
+    const mode = visibility();
+    const visible = mode === 'hidden' ? [] : [...lines]
+      .filter(([id, line]) => line.running || (id === latest && mode === 'all')).map(([, line]) => line.text);
+    if (!shown && !visible.length) return;
+    try {
+      ui.setWidget?.(key, visible.length ? visible : undefined, { placement: 'aboveEditor' });
+      shown = !!visible.length;
+    }
     catch { /* Terminal already closed. */ }
   }
   const create = () => roundProgress(ctx, current, display, (id, line, running = false) => {
     if (id !== latest && !lines.has(id)) return;
-    if (!persistent() && !running) line = undefined;
     if (line) lines.set(id, { text: line, running }); else lines.delete(id);
     paint();
   });
   let last = create();
   const active = new Set<typeof last>();
   return {
+    paint, visible: () => shown,
     begin(continuation: boolean, left: number, repeat: boolean) {
       const number = continuation ? last.nextNumber() : 1;
       if (!active.has(last)) lines.delete(latest);
@@ -49,6 +65,7 @@ export function participantProgress(ctx: ExtensionContext, current: () => boolea
       for (const round of active) round.close();
       last.close();
       lines.clear();
+      shown = false;
       if (ctx.hasUI) try { ui.setWidget?.(key, undefined); } catch { /* Terminal already closed. */ }
     },
   };
@@ -86,7 +103,8 @@ function roundProgress(ctx: ExtensionContext, current: () => boolean, display: (
   const replied = () => [...states.values()].includes('replied');
   function render() {
     const fg = ui.theme.fg.bind(ui.theme);
-    const elapsed = Math.max(0, performance.now() - started);
+    const now = performance.now();
+    const elapsed = Math.max(0, now - started);
     const heading = `Round ${number}${phase ? ' ' + phase : ''}`;
     const parts = [phase === 'complete' ? heading : fg('accent', heading)];
     if (main) parts.push(main);
@@ -101,7 +119,7 @@ function roundProgress(ctx: ExtensionContext, current: () => boolean, display: (
     else for (const [actor, state] of states) {
       const color = state === 'running' ? 'accent' : state === 'draft pending' ? 'warning'
         : ['failed', 'timed out', 'compaction timed out', 'cancelled'].includes(state) ? 'error' : 'muted';
-      const text = state === 'running' ? `${frames[Math.floor(elapsed / 150) % frames.length]} running ${Math.floor((performance.now() - (starts.get(actor) ?? started)) / 1000)}s` : state;
+      const text = state === 'running' ? `${frames[Math.floor(elapsed / 150) % frames.length]} running ${widgetClock(Math.floor((now - (starts.get(actor) ?? started)) / 1000))}` : state;
       const partial = calls.get(actor)?.stop === 'length' && (state === 'replied' || state === 'draft pending');
       const label = partial ? `Output limit reached · Report ${state === 'replied' ? 'path published' : 'pending review'}` : text;
       const summary = `${display(actor)} ${label}`;

@@ -48,6 +48,66 @@ for (const first of [true, false]) test(`all six conditions, both load orders (r
   assert.equal(statuses.readiness, undefined);
 });
 
+test('a conflicting or duplicate readiness decision cannot grant a reservation', () => {
+  for (const decisions of [[false, true], [true, false], [true, true]]) {
+    const events = new EventEmitter();
+    let outstanding = 0;
+    for (const allowed of decisions) events.on('narada:readiness', check => {
+      if (allowed && check.reserve) outstanding++;
+      check.reply(allowed, allowed && check.reserve ? () => outstanding-- : undefined);
+    });
+    const gate = readiness({ events }, 'Schedule');
+    assert.equal(gate.ready({}), false);
+    assert.equal(gate.reserve({}), undefined);
+    assert.equal(outstanding, 0);
+  }
+});
+
+test('a silent or late responder cannot grant permission or retain a ticket', async () => {
+  const events = new EventEmitter();
+  let released = 0;
+  events.on('narada:readiness', check => queueMicrotask(() => {
+    if (check.reserve) check.reply(true, () => released++);
+    else check.reply(false);
+  }));
+  const gate = readiness({ events }, 'Schedule');
+  assert.equal(gate.ready({}), false);
+  assert.equal(gate.reserve({}), undefined);
+  await Promise.resolve();
+  assert.equal(released, 1);
+  const opaque = { events: { emit() {} }, getCommands: () => [{ name: 'readiness' }] };
+  assert.equal(readiness(opaque, 'Repeat').ready({}), false);
+  opaque.getCommands = () => [];
+  assert.equal(readiness(opaque, 'Repeat').ready({}), true);
+  assert.equal(readiness(opaque, 'Repeat').ready({ isIdle: () => false }), false);
+});
+
+test('a claimed late reply blocks standalone fallback and a competing grant on a void bus', async () => {
+  let competing = false, released = 0;
+  const gate = readiness({ getCommands: () => [], events: { emit(_, check) {
+    const reply = check.claim();
+    queueMicrotask(() => reply(false));
+    if (competing) check.reply(true, () => released++);
+  } } }, 'Queue');
+  assert.equal(gate.ready({}), false);
+  competing = true;
+  assert.equal(gate.reserve({}), undefined);
+  assert.equal(released, 1);
+  await Promise.resolve();
+});
+
+test('an activity query cannot modify the owner registry or its operations', t => {
+  const { pi, begin, gate, ctx } = harness(t);
+  const end = begin('publication', 'A');
+  pi.events.emit('narada:activity-query', (_, active) => {
+    assert.ok(Object.isFrozen([...active][0]));
+    active.clear();
+  });
+  assert.equal(gate.ready(ctx), false);
+  end();
+  assert.ok(gate.ready(ctx));
+});
+
 test('simultaneous sources reserve one input; old releases cannot remove a new ticket', t => {
   const { pi, ctx, gate, fire } = harness(t);
   const other = readiness(pi, 'Repeat');

@@ -1,13 +1,32 @@
 import type { CompactionFailure } from './participant-compaction.js';
+import type { CallDiagnostic } from './participant-usage.js';
 import { Worker } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 
 export type PromptRef = { plan: string; step: number };
-export type OperationName = 'response' | 'compaction' | 'private' | 'delivery' | 'exchange' | 'publication';
-export type Outcome = 'local-queue' | 'started' | 'replied' | 'silent' | 'failed' | 'timeout' | 'cancelled' | 'complete' | 'blocked' | 'held' | 'discarded' | 'deferred' | 'paused' | 'resumed' | 'reset';
+export type OperationName = 'transport' | 'response' | 'compaction' | 'private' | 'delivery' | 'exchange' | 'publication';
+export type SubmissionOutcome = 'consumed' | 'handled' | 'withdrawn' | 'rejected' | 'replaced';
+export type PublicationEnd = SubmissionOutcome | 'tracking-ended' | 'cancelled' | 'failed';
+export type Outcome = PublicationEnd | 'local-queue' | 'awaiting-outcome' | 'trace' | 'started' | 'replied' | 'silent' | 'timeout' | 'complete' | 'blocked' | 'held' | 'discarded' | 'deferred' | 'paused' | 'resumed' | 'reset';
 export type Cause = 'stream' | 'tool' | 'result';
 export type Label = 'Blocking' | 'Background';
-type Row = [string, number, number, string, OperationName, number, Outcome, Cause | CompactionFailure | null, number, string | null, number | null, Label];
+type TransportDetail = `request=${string}`;
+type Row = [string, number, number, string, OperationName, number, Outcome, string | null, number, string | null, number | null, Label, string | null];
+
+// Only local IDs, fixed labels and validated counters may cross the provider boundary.
+const phases = new Set(['observer', 'ws_attempt', 'ws_mapped', 'ws_error', 'ws_retry', 'ws_fallback', 'ws_done', 'sse_attempt', 'sse_error',
+  'sse_header_abort', 'sse_headers', 'sse_status_retry', 'sse_retry', 'sse_done', 'terminal_error', 'aborted']);
+const causes = new Set(['none', 'ws_connect_timeout', 'ws_idle_timeout', 'sse_headers_timeout',
+  'undici_headers_timeout', 'undici_body_timeout', 'undici_connect_timeout', 'socket_timeout',
+  'api_timeout_text', 'api_error', 'timeout_text', 'other']);
+type WebSocketSnapshot = { parsed: number; mapped: boolean; lastMessageAgoMs: number | null };
+export type TransportTrace = () => (phase: string, cause: string, snapshot?: WebSocketSnapshot) => void;
+function socketDetail({ parsed, mapped, lastMessageAgoMs }: WebSocketSnapshot) {
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || typeof mapped !== 'boolean') return '';
+  if (parsed === 0 ? mapped || lastMessageAgoMs !== null :
+    lastMessageAgoMs === null || !Number.isSafeInteger(lastMessageAgoMs) || lastMessageAgoMs < 0) return '';
+  return ` parsed=${parsed} mapped=${mapped} lastMessageAgoMs=${lastMessageAgoMs ?? 'none'}`;
+}
 type Filter = Record<string, string | number>;
 export function filters(args: string) {
   const result: Filter = {};
@@ -66,7 +85,7 @@ export function diagnostics(path: string | undefined, limits: () => { days: numb
           busy = failed = false; inflight = []; total = count;
           if (results) {
             query?.done(results.map((r: Record<string, string | number>) => `${new Date(r.first).toISOString()} ${r.actor} ${r.operation} #${r.attempt} ${r.event} ${r.readiness}` +
-              (r.event === 'failed' && r.cause ? ` failure=${r.cause}` : r.cause ? ` ${r.cause} ×${r.count} until ${new Date(r.last).toISOString()}` : '') + (r.plan ? ` cycle=${r.plan} prompt=${r.step}` : '')).join('\n') || 'No matching events.');
+              (r.event === 'trace' ? ` ${r.cause}` : r.event === 'failed' && r.cause ? ` failure=${r.cause}` : r.cause ? ` ${r.cause} ×${r.count} until ${new Date(r.last).toISOString()}` : '') + (r.details ? ` ${r.details}` : '') + (r.plan ? ` cycle=${r.plan} prompt=${r.step}` : '')).join('\n') || 'No matching events.');
             query = undefined;
           }
           if (!query) worker?.unref();
@@ -86,13 +105,32 @@ export function diagnostics(path: string | undefined, limits: () => { days: numb
   // Read the saved count and apply retention even when a reopened session is idle.
   schedule(100);
   return {
-    record(actor: string, operation: OperationName, attempt: number, event: Outcome, label: Label, ref?: PromptRef, reset?: { cause: Cause; count: number; first: number; last: number }, category?: CompactionFailure) {
+    transport(actor: string, attempt: number, ref?: PromptRef): TransportTrace {
+      return () => {
+        const id = randomUUID();
+        const write: ReturnType<TransportTrace> = (phase, cause, snapshot) => {
+          if (!phases.has(phase) || !causes.has(cause)) return;
+          const detail = phase === 'ws_error' && snapshot ? socketDetail(snapshot) : '';
+          this.record(actor, 'transport', attempt, 'trace', 'Background', ref, undefined,
+            `request=${id} phase=${phase} cause=${cause}${detail}`);
+        };
+        write('observer', 'none');
+        return write;
+      };
+    },
+    record(actor: string, operation: OperationName, attempt: number, event: Outcome, label: Label, ref?: PromptRef, reset?: { cause: Cause; count: number; first: number; last: number }, category?: CompactionFailure | TransportDetail, call?: CallDiagnostic) {
       if (closing || !path || !/^(?:[A-J]|-)$/.test(actor)) return;
       const now = Date.now();
       const valid = ref && /^[a-f0-9-]{36}$/i.test(ref.plan) && Number.isSafeInteger(ref.step);
       if (buffer.length === 1024) { buffer.shift(); dropped++; }
-      buffer.push([randomUUID(), reset?.first ?? now, reset?.last ?? now, actor, operation, attempt, event, reset?.cause ?? category ?? null,
-        reset?.count ?? 1, valid ? ref.plan : null, valid ? ref.step : null, label]);
+      const failure = operation === 'response' && event === 'failed' ? call : undefined;
+      const cause = operation === 'response' && event === 'failed'
+        ? failure?.failure?.replaceAll(' ', '-') ?? 'response-failed' : null;
+      // Only the sanitized call summary can cross to the worker, never the assistant message.
+      const details = failure && JSON.stringify({ attemptId: failure.attemptId, stop: failure.stop, http: failure.http,
+        code: failure.code, transportCode: failure.transportCode, streamEnd: failure.streamEnd, sdk: failure.sdk });
+      buffer.push([randomUUID(), reset?.first ?? now, reset?.last ?? now, actor, operation, attempt, event, reset?.cause ?? category ?? cause,
+        reset?.count ?? 1, valid ? ref.plan : null, valid ? ref.step : null, label, details ?? null]);
       if (!failed && !busy && buffer.length === 1) { clearTimeout(timer); timer = undefined; schedule(100); }
     },
     summary: () => !path ? 'Diagnostics: no persistent session.' : `Diagnostics: ${total ?? '?'} saved, ${buffer.length + inflight.length} pending, ${dropped} dropped${failed ? ', storage unavailable' : ''}.`,

@@ -137,7 +137,7 @@ function setup(t, reply, hooks = {}) {
       if (hooks.forward) return hooks.forward('sendUserMessage', text, options);
       hooks.beforeSend?.(text);
       const submissionReceipt = Object.freeze({});
-      onSubmission?.(submissionReceipt, undefined, hooks.withdraw && (() => hooks.withdraw(submissionReceipt)));
+      onSubmission?.(submissionReceipt, hooks.submissionOutcome?.(text), hooks.withdraw && (() => hooks.withdraw(submissionReceipt)));
       const message = { role: 'user', content: text };
       posts.push({ message, options, submissionReceipt, start: (source = 'extension') => {
         assert.equal(fire('input', { source, text, submissionReceipt }).action, 'continue');
@@ -152,6 +152,7 @@ function setup(t, reply, hooks = {}) {
     setActiveTools: names => { tools = names; },
     on: (event, handle) => handlers.set(event, handle),
     registerToolRenderer: fn => { resolver = fn; },
+    registerShortcut: (key, spec) => hooks.shortcuts?.set(key, () => spec.handler(ctx)),
     registerCommand: (name, spec) => {
       if (name === 'diagnostics') { inspect = args => spec.handler(args, ctx); return; }
       if (name === 'dm') dm = args => spec.handler(args, ctx);
@@ -259,16 +260,56 @@ function setup(t, reply, hooks = {}) {
   return { dir, ctx, entries, renderers, mainInputs, ui: ctx.ui, dm, inspect, menu, idle: compactionMenu, auto: compactionMenu, events, command, posts, requests, notices, prompts, fire, exchange, submit, resolver, manage, tools: () => tools, reject: () => { approve = false; } };
 }
 
+test('idle panel reacts to pause, rename and resume without a clock tick', async t => {
+  const h = setup(t, silent);
+  let row;
+  h.ui.setWidget = (key, rows) => { if (key === 'narada:participant-activity') row = rows?.[0]; };
+  await h.command('connect local/one');
+  assert.match(row, /Idle/);
+  await h.command('pause A');
+  assert.match(row, /Paused/);
+  await h.command('name A Luna');
+  assert.match(row, /Luna.*Paused/);
+  await h.command('resume A');
+  assert.match(row, /Luna.*Idle/);
+});
+
+test('Alt+S toggles the displayed panel and the participant menu restores Automatic', async t => {
+  const shortcuts = new Map();
+  const h = setup(t, silent, { shortcuts, persistent: true });
+  const toggle = shortcuts.get('alt+s');
+  const rows = new Map();
+  h.ui.setWidget = (key, lines) => lines ? rows.set(key, lines.join('\n')) : rows.delete(key);
+  sessionDefaults(h.dir, 'test').save({ trigger: 'on', statusVisibility: 'activity or failure' });
+  await toggle(); // Disconnected: no override.
+  await h.fire('session_start');
+  await h.command('connect local/one');
+  assert.equal(rows.size, 0);
+  await toggle();
+  assert.match(rows.get('narada:participant-activity'), /Idle/);
+  await toggle();
+  await h.exchange('hidden turn');
+  assert.equal(rows.size, 0);
+  await toggle();
+  assert.match(rows.get('narada:participant-round'), /Round 1 complete/);
+  assert.match(rows.get('narada:participant-activity'), /response silent/);
+  await h.fire('session_shutdown', { reason: 'reload' });
+  await h.fire('session_start', { reason: 'reload' });
+  assert.match(rows.get('narada:participant-activity'), /Idle/);
+  await h.menu('Participant Status Panel', 'Automatic');
+  assert.equal(rows.size, 0);
+});
+
 // Run the repeat settlement hook first. The native terminal probe loads participants first.
-async function repeatSession(t, reply, { models = 'local/one', defaults, createSessions, persistent } = {}) {
-  const h = setup(t, reply, { createSessions, persistent });
+async function repeatSession(t, reply, { models = 'local/one', defaults, createSessions, persistent, stock } = {}) {
+  const h = setup(t, reply, { createSessions, persistent, stock });
   if (defaults) sessionDefaults(h.dir, 'test').save(defaults);
   await h.fire('session_start');
   await h.command(`connect ${models}`);
   const commands = new Map(), handlers = new Map(), sent = [];
   let start;
   const checkpoints = [], retries = [];
-  registerRepeat({ events: h.events, appendEntry(type, data) {
+  registerRepeat({ events: h.events, getCommands: () => [...commands.keys()].map(name => ({ name })), appendEntry(type, data) {
     if (type === 'narada:cycle-progress-v1') checkpoints.push(data);
     if (type === 'narada:cycle-retry-v1') retries.push(data);
   }, sendUserMessage: text => { sent.push(text); start = AsyncLocalStorage.snapshot(); },
@@ -297,7 +338,7 @@ async function repeatSession(t, reply, { models = 'local/one', defaults, createS
 }
 
 for (const execution of ['sequential', 'parallel']) for (const followUps of [1, 2]) {
-  test(`repeat and operator reserve the same Main-only inputs (${execution}, limit ${followUps})`, async t => {
+  test(`repeat steps have independent admission; ordinary inputs keep reservations (${execution}, limit ${followUps})`, async t => {
     const results = [];
     const prompts = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'];
     for (const cycle of [false, true]) {
@@ -309,11 +350,83 @@ for (const execution of ['sequential', 'parallel']) for (const followUps of [1, 
       }
       results.push(h.requests.map(r => [r.actor, r.messages[0].text, r.earlierPublicInputs]));
     }
-    assert.deepEqual(results[0], results[1]);
-    assert.deepEqual(results[1].filter(([id]) => id === 'A').map(([, input]) => input),
-      followUps === 1 ? ['one', 'four', 'seven'] : ['one', 'two', 'six', 'seven']);
+    for (const actor of ['A', 'B']) {
+      assert.deepEqual(results[0].filter(([id]) => id === actor).map(([, input]) => input),
+        followUps === 1 ? ['one', 'four', 'seven'] : ['one', 'two', 'six', 'seven']);
+      assert.deepEqual(results[1].filter(([id]) => id === actor), prompts.map(input => [actor, input, undefined]));
+    }
   });
 }
+
+const threeSpeakers = 'local/one local/two local/one';
+for (const execution of ['sequential', 'parallel']) test(`repeat step input snapshots: ${execution}`, async t => {
+  const h = await repeatSession(t, r => `post-${r.actor}`, { models: threeSpeakers, defaults: { execution, priority: 'list order' } });
+  await h.runCycle(['review', 'repair'], 2);
+  for (const prompt of ['review', 'repair', 'review', 'repair']) {
+    const before = h.requests.length;
+    await h.complete();
+    const calls = h.requests.slice(before).sort((a, b) => a.actor.localeCompare(b.actor));
+    assert.deepEqual(calls.map(r => r.actor), ['A', 'B', 'C']);
+    const expected = [{ author: 'O', text: prompt }, { author: 'P', text: 'Main reply' }];
+    for (const r of calls) {
+      assert.deepEqual(r.messages, expected);
+      assert.deepEqual(r.newOperatorIndexes, [0]);
+      assert.deepEqual(r.newMainIndexes, [1]);
+      if (execution === 'sequential') expected.push({ author: r.actor, text: `post-${r.actor}` });
+    }
+  }
+  assert.equal(h.posts.length, 12);
+});
+
+for (const stock of [false, true]) for (const followUps of [1, 2]) test(`Main consumption does not replay a shared post (stock ${stock}, limit ${followUps})`, async t => {
+  const h = await repeatSession(t, r => r.actor === 'A' && r.messages[0].text === 'review' ? 'markA' : silent(),
+    { models: threeSpeakers, stock, defaults: { trigger: 'on', followUps, priority: 'list order' } });
+  await h.runCycle(['review', 'repair'], 1);
+  await h.complete();
+  assert.equal(h.requests.length, 3);
+  const [post] = h.posts;
+  if (stock) h.fire('before_agent_start', { messageType: 'custom', message: post.message });
+  else post.start();
+  h.fire('message_end', { message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'follow-up' }] } });
+  await h.fire('agent_settled'); await settle();
+  assert.equal(h.requests.length, followUps === 1 ? 3 : 6);
+  for (const r of h.requests.slice(3)) assert.deepEqual(r.messages, [{ author: 'P', text: 'follow-up' }]);
+  await h.complete();
+  for (const r of h.requests.slice(-3)) {
+    assert.equal(r.messages[0].text, 'repair');
+    assert.equal(r.earlierPublicInputs, undefined);
+  }
+  for (const actor of ['B', 'C']) assert.equal(h.requests.filter(r => r.actor === actor && r.messages.some(m => m.text === 'markA')).length, 1);
+});
+
+test('sequential sharing checks delivery, exclusions and recipient without an extra peer call', async t => {
+  const h = await repeatSession(t, r => r.actor === 'A' ? 'blocked' : r.actor === 'B' ? '@C directed' : 'last',
+    { models: threeSpeakers, defaults: { priority: 'list order', trigger: 'on', followUps: 4 } });
+  await h.command('delivery deny A B');
+  await h.command('context C exclude A');
+  await h.runCycle(['review'], 1);
+  await h.complete(); await settle();
+  assert.deepEqual(h.requests.map(r => r.messages.slice(2)), [[], [], [{ author: 'B', text: '@C directed' }]]);
+});
+
+test('a shared post alone cannot start a turn or recall a previous speaker', async t => {
+  const h = await repeatSession(t, r => `post-${r.actor}`, { models: threeSpeakers, defaults: { priority: 'list order' } });
+  await h.command('context B exclude O');
+  await h.command('context B exclude P');
+  await h.runCycle(['check'], 1);
+  await h.complete();
+  assert.deepEqual(h.requests.map(r => [r.actor, r.messages.slice(2)]), [['A', []], ['C', [{ author: 'A', text: 'post-A' }]]]);
+});
+
+for (const audience of ['Main only', 'peers only']) test(`sequential repeat respects ${audience}`, async t => {
+  const h = await repeatSession(t, r => r.actor === 'A' ? 'marker' : silent(),
+    { models: threeSpeakers, defaults: { priority: 'list order', audience, trigger: 'on', followUps: 3 } });
+  await h.runCycle(['review'], 1);
+  await h.complete(); await settle();
+  const extra = audience === 'Main only' ? [] : [{ author: 'A', text: 'marker' }];
+  assert.deepEqual(h.requests.map(r => r.messages.slice(2)), [[], extra, extra]);
+  assert.equal(h.posts.length, audience === 'Main only' ? 1 : 0);
+});
 
 test('each cycle step delivers the current prompt and Main reply once, including the final step', async t => {
   const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 4 } });
@@ -329,7 +442,7 @@ test('each cycle step delivers the current prompt and Main reply once, including
 });
 
 test('repeat waits through the final turn and releases the prompt for later ordinary input', async t => {
-  const h = await repeatSession(t, silent, { defaults: { trigger: 'on', followUps: 5 } });
+  const h = await repeatSession(t, silent);
   await h.run('5 check scope');
   for (let i = 1; i <= 5; i++) {
     assert.equal(h.sent.length, i);
@@ -349,13 +462,13 @@ test('repeat waits through the final turn and releases the prompt for later ordi
   assert.equal(h.sent.length, 6);
 });
 
-test('direct repeat requests do not start Main and use the operator reservation rule', async t => {
+test('direct repeat requests do not start Main and have independent admission', async t => {
   const h = await repeatSession(t, silent);
   await h.runCycle(['@A first', '@A reserved', 'next Main'], 1);
-  assert.deepEqual(h.requests.map(r => r.messages), [[{ author: 'O', text: '@A first' }]]);
+  assert.deepEqual(h.requests.map(r => r.messages), ['@A first', '@A reserved'].map(text => [{ author: 'O', text }]));
   assert.deepEqual(h.sent, ['next Main']);
-  assert.deepEqual(h.checkpoints.filter(e => e.phase === 'recipient').map(e => e.outcome), ['intentional silence', 'limit']);
-  assert.match(h.notices.join(' '), /Auto-reply limit reached/);
+  assert.deepEqual(h.checkpoints.filter(e => e.phase === 'recipient').map(e => e.outcome), ['intentional silence', 'intentional silence']);
+  assert.doesNotMatch(h.notices.join(' '), /Auto-reply limit reached/);
   await h.complete();
   assert.equal(h.requests.at(-1).messages[0].text, 'next Main');
 });
@@ -723,6 +836,8 @@ if (process.env.PI_LIVE_PARTICIPANT_PROBE === 'luna') test('live Luna router', {
   t.after(() => runtime.settleCredentialWrites());
   h.ctx.modelRegistry.getAvailable = () => [model];
   h.tools().push('read', 'bash');
+  // The probe needs four consecutive public turns, without a Main-only turn.
+  sessionDefaults(h.dir, 'test').save({ trigger: 'on', followUps: 4 });
   await h.command('connect openai-codex/gpt-6-luna');
   await h.menu('A (', 'Settings', 'Context and caching', 'Share tool results', 'On');
   await h.menu('A (', 'File access: Off', 'On');
@@ -1850,8 +1965,66 @@ for (const stock of [true, false]) test(`Pi waits for the last compaction listen
   assert.equal(sessionManager.getBranch().filter(entry => JSON.stringify(entry).includes('latch-probe-post')).length, 1);
 });
 
+test('one publication stays active from the local queue until Pi reports its outcome', async t => {
+  const outcome = Promise.withResolvers();
+  const h = setup(t, () => 'post', { persistent: true, submissionOutcome: () => outcome.promise });
+  const events = [];
+  for (const phase of ['start', 'end']) h.events.on(`narada:activity-${phase}`, op => {
+    if (op.kind === 'publication') events.push(phase);
+  });
+  await h.command('connect local/one');
+  await h.fire('session_before_compact', { preparation: {} });
+  await h.submit('start');
+  assert.equal(h.posts.length, 0);
+  assert.deepEqual(events, ['start']);
+  await h.fire('session_compact_failed', { aborted: true });
+  await settle();
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual(events, ['start']);
+  await h.command('status');
+  assert.match(h.notices.at(-1), /Publication pending · Blocks automated prompts · elapsed \d+s · Pending input IDs: 0/);
+  outcome.resolve('consumed');
+  await settle();
+  assert.deepEqual(events, ['start', 'end']);
+  await h.command('status');
+  assert.match(h.notices.at(-1), /Last publication: consumed/);
+  await h.inspect('actor=A operation=publication');
+  const phases = h.notices.at(-1).split('\n').reverse().map(row => row.match(/publication #1 (\S+)/)[1]);
+  assert.deepEqual(phases, ['started', 'local-queue', 'awaiting-outcome', 'consumed']);
+});
+
+test('queue replacement ends tracking once and does not infer consumption', async t => {
+  const outcome = Promise.withResolvers();
+  const h = setup(t, () => 'post', { persistent: true, submissionOutcome: () => outcome.promise });
+  await h.command('connect local/one');
+  await h.submit('start');
+  await h.fire('session_tree');
+  outcome.resolve('consumed');
+  await settle();
+  await h.inspect('actor=A operation=publication');
+  const history = h.notices.at(-1);
+  assert.match(history, /publication #1 cancelled Blocking/);
+  assert.equal(history.split('\n').length, 3);
+  assert.doesNotMatch(history, /consumed|complete/);
+});
+
+for (const result of ['handled', 'withdrawn', 'rejected', 'replaced', 'unknown-value', 'promise-error']) {
+  test(`publication result ${result} is not consumption`, async t => {
+    const h = setup(t, () => 'post', { persistent: true, submissionOutcome: () => result === 'promise-error'
+      ? Promise.reject(Error('secret-error')) : Promise.resolve(result) });
+    await h.command('connect local/one');
+    await h.submit('start');
+    await settle();
+    await h.inspect('actor=A operation=publication');
+    const history = h.notices.at(-1);
+    const expected = ['unknown-value', 'promise-error'].includes(result) ? 'tracking-ended' : result;
+    assert.ok(history.includes(`publication #1 ${expected} Blocking`), history);
+    assert.doesNotMatch(history, /consumed|complete|unknown-value|secret-error/);
+  });
+}
+
 test('a rejected queued publication cannot block the next item or change its mode', async t => {
-  const h = setup(t, r => `post ${r.actor}`, { beforeSend(text) {
+  const h = setup(t, r => `post ${r.actor}`, { persistent: true, beforeSend(text) {
     if (text === 'post A') throw Error('not accepted');
   } });
   await h.command('connect local/one local/two');
@@ -1862,6 +2035,10 @@ test('a rejected queued publication cannot block the next item or change its mod
   assert.deepEqual(h.posts.map(p => p.message.content), ['post B']);
   assert.deepEqual(h.posts[0].options, { deliverAs: 'steer', expandPromptTemplates: false });
   assert.match(h.notices.join(' '), /rejected a queued input/);
+  await h.inspect('operation=publication');
+  assert.match(h.notices.at(-1), /A publication #1 failed Blocking/);
+  assert.match(h.notices.at(-1), /B publication #1 tracking-ended Blocking/);
+  assert.doesNotMatch(h.notices.at(-1), /consumed|complete/);
   assert.ok(!(await h.fire('session_before_tree', { preparation: { entriesToSummarize: [] } }))?.cancel);
 });
 
@@ -4225,6 +4402,47 @@ test('a retained member keeps its usage identity and slot after removal', async 
   await h.command('usage');
   assert.match(h.notices.at(-1), /\[A\] local\/one \(previous\).*Total: 120/);
   assert.match(h.notices.at(-1), /\[B\] local\/one · .*Total: 240/);
+});
+
+test('public failures join SQLite to usage by attempt, with only allowlisted SDK fields', async t => {
+  const h = setup(t, silent, { persistent: true });
+  let calls = 0;
+  h.ctx.modelRegistry.complete = async (_model, _context, options) => {
+    const first = ++calls === 1;
+    if (first) options.onResponse({ status: 502 });
+    return { stopReason: 'error', content: [], errorMessage: 'secret-body',
+      usage: first ? undefined : { input: 20, output: 2, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
+      diagnostics: [{ type: 'secret-type', details: { body: 'secret-body' } }, first ? {
+        type: 'provider_transport_failure', error: { name: 'TypeError', message: 'secret-message', code: 'ECONNRESET', stack: 'secret-stack' },
+        details: { phase: 'after_message_stream_start', configuredTransport: 'websocket', eventsEmitted: true,
+          requestBytes: 1234, fallbackTransport: 'secret-transport', headers: 'secret-headers' },
+      } : { type: 'pi_messages_response_failure', error: { name: 'secret-name', code: 'secret-code', message: 'secret-error' },
+        details: { status: 503, url: 'secret-url', body: 'secret-body', error: { code: 'secret-code' } } }],
+    };
+  };
+  await h.command('connect local/one');
+  await h.exchange('test');
+  for (let i = 0; i < 50 && calls < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  await settle();
+  const notes = h.entries.filter(e => e.customType === 'narada:participant-usage-missing' || e.type === 'usage').map(e => JSON.parse(e.data?.note ?? e.note));
+  assert.deepEqual(notes.map(n => n.phase), ['initial', 'retry']);
+  assert.notEqual(notes[0].attemptId, notes[1].attemptId);
+  assert.deepEqual(notes[0].sdk, [{ type: 'provider_transport_failure', name: 'TypeError', code: 'ECONNRESET', phase: 'after_message_stream_start', configuredTransport: 'websocket', eventsEmitted: true, requestBytes: 1234 }]);
+  assert.deepEqual(notes[1].sdk, [{ type: 'pi_messages_response_failure', status: 503 }]);
+  await h.inspect('actor=A operation=response failure=incomplete-provider-response');
+  const rows = h.notices.at(-1).split('\n').reverse();
+  assert.equal(rows.length, 2);
+  for (const [i, note] of notes.entries()) {
+    assert.match(note.attemptId, /^[a-f0-9-]{36}$/);
+    assert.ok(rows[i].includes(`response #${i + 1} failed`));
+    const detail = JSON.parse(rows[i].slice(rows[i].indexOf('{')));
+    assert.equal(detail.attemptId, note.attemptId);
+    assert.deepEqual(detail.sdk, note.sdk);
+    assert.equal(detail.http, i === 0 ? 502 : undefined);
+  }
+  assert.doesNotMatch(JSON.stringify([h.entries, h.notices]), /secret-/);
+  const db = readdirSync(h.dir).find(file => file.endsWith('.diagnostics.sqlite'));
+  assert.equal(readFileSync(join(h.dir, db)).includes('secret-'), false);
 });
 
 test('public errors distinguish early stream ends from unconfirmed transport failures', async t => {

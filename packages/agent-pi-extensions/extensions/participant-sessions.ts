@@ -2,6 +2,7 @@ import { calculateContextTokens, createAgentSession, createExtensionRuntime, Mod
   type AgentSession, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { Choice, Completion } from './participant-files.js';
 import type { Meter } from './participant-usage.js';
+import type { TransportTrace } from './participant-diagnostics.js';
 import { compactionFailure, type ReportFailure } from './participant-compaction.js';
 import { effective } from './participant-settings.js';
 import type { PublicFact } from './participant-memory.js';
@@ -39,7 +40,7 @@ type Memory = Exclude<Channel, 'retry'>;
 export type Sessions = {
   publicContextPercent?(actor: string): number | undefined;
   run(request: Request): Promise<Reply>; reset(actor: string, scope?: 'public' | 'all'): void; close(): void;
-  compact(actor: string, channel: Memory, meter: Meter, signal: AbortSignal, threshold: number, minimum?: number, advance?: () => void, report?: ReportFailure): Promise<string>;
+  compact(actor: string, channel: Memory, meter: Meter, signal: AbortSignal, threshold: number, minimum?: number, advance?: () => void, report?: ReportFailure, trace?: TransportTrace): Promise<string>;
 };
 
 function configureThreshold(session: AgentSession, model: Choice, percent: number) {
@@ -123,7 +124,7 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
       closed = true;
       for (const actor of new Set([...publicSessions.keys(), ...privateSessions.keys(), ...Array.from(active.values(), owner => owner.actor)])) reset(actor);
     },
-    async compact(actor, channel, meter, signal, threshold, minimum, advance, report) {
+    async compact(actor, channel, meter, signal, threshold, minimum, advance, report, trace) {
       const history = channel === 'public' ? publicSessions : privateSessions;
       const entry = history.get(actor);
       if (!entry) return 'no history';
@@ -148,6 +149,12 @@ export function participantSessions(cwd: string, createRuntime = () => ModelRunt
         signal.addEventListener('abort', abort, { once: true });
         const stream = session.agent.streamFunction;
         if (advance) session.agent.streamFunction = async (...args) => {
+          // Separate history and turn-prefix requests. Symbols survive SDK option spreads,
+          // but never enter JSON request bodies. Unpatched adapters ignore the observer.
+          if (trace) {
+            try { args[2] = Object.assign({}, args[2], { [Symbol.for('narada.compaction.transport.v1')]: trace() }); }
+            catch { /* A diagnostic failure must not prevent the summary request. */ }
+          }
           const events = await stream(...args);
           const update = streamProgress(advance);
           for await (const event of events) if ('delta' in event) update(event);

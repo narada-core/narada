@@ -156,6 +156,7 @@ export function providerFailure(message: string) {
 // Only fixed labels and numeric counters may leave the provider boundary.
 // Error strings and response headers can contain prompts, credentials or URLs.
 export type CallDiagnostic = {
+  attemptId: string; sdk?: ReturnType<typeof sdkDiagnostics>;
   stop: string; failure?: string; http?: number; code?: string; output?: number; limit?: number;
   reasoning?: number; reasoningBudget?: number;
   transportCode?: string; streamEnd?: 'before_completion' | 'unknown';
@@ -175,6 +176,31 @@ function transportDiagnostic(message: string) {
 }
 const knownCodes = [...transportCodes, 'server_error', 'rate_limit_exceeded', 'context_length_exceeded', 'invalid_request_error',
   'insufficient_quota', 'overloaded_error', 'content_filter', 'max_output_tokens'];
+// SDK diagnostics can contain stacks, URLs, headers, response bodies and request text.
+// Select individual primitives, never a provider object or an arbitrary error string.
+function sdkDiagnostics(raw: unknown) {
+  if (!Array.isArray(raw)) return;
+  const pick = (value: unknown, allowed: string[]) => typeof value === 'string' && allowed.includes(value) ? value : undefined;
+  const rows = [];
+  for (const entry of raw.slice(-4)) {
+    const type = pick(entry?.type, ['provider_transport_failure', 'pi_messages_response_failure']);
+    if (!type) continue;
+    const d = entry.details, error = entry.error;
+    const name = pick(error?.name, ['Error', 'TypeError', 'AbortError', 'TimeoutError', 'APIError', 'WebSocketError', 'PiMessagesResponseError']);
+    const code = pick(error?.code, knownCodes);
+    if (type === 'provider_transport_failure') {
+      rows.push({ type, name, code,
+        configuredTransport: pick(d?.configuredTransport, ['sse', 'websocket', 'websocket-cached', 'auto']),
+        fallbackTransport: pick(d?.fallbackTransport, ['sse']),
+        eventsEmitted: typeof d?.eventsEmitted === 'boolean' ? d.eventsEmitted : undefined,
+        phase: pick(d?.phase, ['before_message_stream_start', 'after_message_stream_start']),
+        requestBytes: Number.isSafeInteger(d?.requestBytes) && d.requestBytes >= 0 ? d.requestBytes : undefined });
+    } else {
+      rows.push({ type, name, code, status: Number.isInteger(d?.status) && d.status >= 100 && d.status <= 599 ? d.status : undefined });
+    }
+  }
+  return rows.length ? rows : undefined;
+}
 function diagnostic(reply: Awaited<ReturnType<Completion>>, limit?: number, http?: number): CallDiagnostic {
   const stop = ['stop', 'toolUse', 'length', 'aborted', 'error'].includes(reply.stopReason) ? reply.stopReason : 'unknown';
   const failure = publicFailure(reply);
@@ -184,7 +210,8 @@ function diagnostic(reply: Awaited<ReturnType<Completion>>, limit?: number, http
   // Pi also emits zero when the provider omits the reasoning breakdown.
   const reasoning = reply.usage?.reasoning;
   const split = reasoning && Number.isSafeInteger(reasoning) && reasoning > 0 && reasoning <= output ? { reasoning } : {};
-  return { stop, failure, code, http, limit, ...transport, ...split, output: measured(reply.usage) && Number.isSafeInteger(output) && output >= 0 ? output : undefined };
+  const sdk = failure && 'diagnostics' in reply ? sdkDiagnostics(reply.diagnostics) : undefined;
+  return { attemptId: randomUUID(), sdk, stop, failure, code, http, limit, ...transport, ...split, output: measured(reply.usage) && Number.isSafeInteger(output) && output >= 0 ? output : undefined };
 }
 
 export type Meter = {
